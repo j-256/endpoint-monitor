@@ -63,5 +63,8 @@
   },
   "devDependencies": {
     "playwright": "1.65.1"
+  },
+  "overrides": {
+    "ws@8": "8.23.1"
   }
 }
