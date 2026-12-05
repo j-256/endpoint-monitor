@@ -4,6 +4,10 @@ All notable changes to Endpoint Monitor are documented here. The project follows
 
 ## [Unreleased]
 
+### Changed
+
+- Endpoint Monitor is now licensed under the [MIT License](LICENSE)
+
 ## [0.3.0] - 2026-10-23
 
 ### Added

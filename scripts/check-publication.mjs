@@ -142,8 +142,8 @@ async function structuredIssues(files) {
   const packageJson = JSON.parse(
     await readFile(path.join(PROJECT_ROOT, "package.json"), "utf8"),
   )
-  if (packageJson.license !== "AGPL-3.0-only") {
-    issues.push("package.json: license must be AGPL-3.0-only")
+  if (packageJson.license !== "MIT") {
+    issues.push("package.json: license must be MIT")
   }
   if (packageJson.name !== "@j-256/endpoint-monitor") {
     issues.push("package.json: package name must be @j-256/endpoint-monitor")

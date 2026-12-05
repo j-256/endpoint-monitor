@@ -3,7 +3,7 @@
   "version": "0.3.0",
   "private": true,
   "description": "A self-deploying Cloudflare Worker service for explicit public endpoint monitoring",
-  "license": "AGPL-3.0-only",
+  "license": "MIT",
   "keywords": [
     "cloudflare-workers",
     "cloudevents",
