@@ -59,10 +59,10 @@
     "test:watchdog": "python3 -B -m unittest discover -s watchdog -p 'test_*.py'"
   },
   "dependencies": {
-    "wrangler": "4.170.0"
+    "wrangler": "4.171.1"
   },
   "devDependencies": {
-    "playwright": "1.65.1"
+    "playwright": "1.65.2"
   },
   "overrides": {
     "ws@8": "8.23.1"
