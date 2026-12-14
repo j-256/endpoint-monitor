@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent cron observer for Endpoint Monitor, using only Python's standard library"""
+"""Independent cron observer for Endpoint Monitor and optional Hookrelay delivery evidence"""
 
 import argparse
 import copy
@@ -42,10 +42,21 @@ RECOVERY_STABLE_SECONDS = 300
 MIN_SAMPLE_SECONDS = 45
 MAX_SAMPLE_GAP_SECONDS = 180
 MAX_AGE_SECONDS = 180
+SWEEP_MAX_AGE_SECONDS = 12 * 60
+RELAY_URL = "hookrelay_status_url"
+RELAY_TOKEN = "hookrelay_status_token_file"
+RELAY_STATE = "hookrelay-state.json"
+RELAY_ALERTS = (("selfExcluded", "hookrelay-self-excluded"), ("permanent", "hookrelay-rejected"),
+                ("retryFailed", "hookrelay-retry-failed"), ("overdue", "hookrelay-overdue"))
+RELAY_COUNTS = tuple(key for key, _ in RELAY_ALERTS) + ("pending",)
+RELAY_IMMEDIATE = frozenset(reason for _, reason in RELAY_ALERTS) | {"hookrelay-sweep-stale"}
 CLOCK_SKEW_SECONDS = 30
 HTTP_TIMEOUT_SECONDS = 10
 SMTP_TIMEOUT_SECONDS = 15
 PROCESS_TIMEOUT_SECONDS = 45
+# Two bounded HTTP calls and two SMTP attempts leave time to persist both outcomes
+PAIRED_HTTP_SECONDS = 9
+PAIRED_SMTP_SECONDS = 11
 MAX_RESPONSE_BYTES = 512 * 1024
 MAX_PRIVATE_BYTES = 64 * 1024
 MAX_STATE_BYTES = 1024 * 1024
@@ -59,12 +70,7 @@ LOG_BACKUPS = 3
 REMINDER_SECONDS = 3600
 HEARTBEAT_SECONDS = 86400
 UTC = datetime.timezone.utc
-REASONS = frozenset(("fresh", "monitor-disabled", "delivery-disabled", "run-unobserved", "run-clock-invalid",
-                     "response-clock-invalid", "run-cadence-invalid", "run-stale", "run-disabled", "no-targets",
-                     "configuration-not-observed", "monitor-phase-error", "monitor-delivery-error", "status-schema-invalid",
-                     "status-credential-invalid", "status-media-type-invalid", "status-response-too-large", "http-timeout",
-                     "http-network-error", "dns-error", "tls-error", "status-json-invalid", "unknown-error"))
-OBSERVATION_NUMBERS = ("ageSeconds", "schedulerDelayMilliseconds", "durationMilliseconds", "configurationRevision",
+OBSERVATION_NUMBERS = RELAY_COUNTS + ("unreportedRecoveries", "newRecoveries", "ageSeconds", "schedulerDelayMilliseconds", "durationMilliseconds", "configurationRevision",
                        "phaseErrors", "deliveriesFailed", "targetCount", "failedProbes", "httpStatus",
                        "httpElapsedMilliseconds", "dnsMilliseconds", "tcpMilliseconds", "tlsMilliseconds",
                        "responseHeadersMilliseconds", "bodyReadMilliseconds")
@@ -76,9 +82,24 @@ DAILY_MAXIMA = ("maximumAgeSeconds", "maximumSchedulerDelayMilliseconds", "maxim
 MAIL_EVENTS = {"PROBLEM": ("Monitor needs attention", "#b42318"),
                "REMINDER": ("Monitor still needs attention", "#92400e"),
                "RECOVERY": ("Monitor recovered", "#067647"),
-               "HEARTBEAT": ("Monitor healthy", "#175cd3")}
+               "HEARTBEAT": ("Monitor healthy", "#175cd3"),
+               "SUMMARY": ("Hookrelay recovered before notification", "#92400e")}
 DURATION_UNITS = ((SECONDS_PER_DAY, "day"), (3600, "hour"), (60, "minute"), (1, "second"))
+RELAY_DESCRIPTIONS = {
+    "hookrelay-fresh": "Hookrelay has fresh sweep evidence and no overdue or blocked alerts.",
+    "hookrelay-intake-paused": "Hookrelay cannot accept events. Check the recovery key in the protected health dashboard.",
+    "hookrelay-alerts-disabled": "Hookrelay cannot read an enabled operational alert configuration. Check the operations destinations.",
+    "hookrelay-sweep-unobserved": "Hookrelay has no completed maintenance sweep on record.",
+    "paired-probe-timeout": "The Hookrelay or Endpoint Monitor request exceeded the paired watchdog budget of {probe_limit}.",
+    "hookrelay-sweep-stale": "The last completed Hookrelay sweep was scheduled at least {sweep_limit} ago. Check scheduled execution.",
+    "hookrelay-self-excluded": "The failing destination is the only alert route. Hookrelay skipped sending the alert to itself.",
+    "hookrelay-rejected": "The alert destination rejected the request. Check the destination and its credentials.",
+    "hookrelay-retry-failed": "Alert delivery failed again after a retry. Check destination availability and the alert history.",
+    "hookrelay-overdue": "An operational alert or retry is overdue. Check the delivery backlog and scheduled sweeps.",
+    "hookrelay-recovered-unreported": "Hookrelay recorded recovery before confirming an operational alert. Review the resolved signals.",
+}
 REASON_DESCRIPTIONS = {
+    **RELAY_DESCRIPTIONS,
     "fresh": "The watchdog is running and the monitor has fresh completed-run evidence.",
     "monitor-disabled": "Monitoring is disabled in the status endpoint's active configuration.",
     "delivery-disabled": "Alert delivery is disabled in the status endpoint's active configuration.",
@@ -96,13 +117,14 @@ REASON_DESCRIPTIONS = {
     "status-credential-invalid": "The watchdog could not read a valid status token from its local credential file.",
     "status-media-type-invalid": "The status endpoint returned a content type other than application/json.",
     "status-response-too-large": "The status response exceeded the watchdog's {maximum_kib:g} KiB size limit.",
-    "http-timeout": "The status request timed out; its socket timeout is {timeout}.",
+    "http-timeout": "The status request timed out. Its socket timeout is {timeout}.",
     "http-network-error": "The watchdog's network request to the status endpoint failed.",
     "dns-error": "The watchdog could not resolve the status endpoint's hostname.",
     "tls-error": "The watchdog could not establish a secure TLS connection to the status endpoint.",
     "status-json-invalid": "The status endpoint's response could not be read as valid UTF-8 JSON.",
     "unknown-error": "The watchdog could not confirm monitor health because of an unrecognized error.",
 }
+REASONS = frozenset(REASON_DESCRIPTIONS)
 
 
 def finite_number(value, maximum=1e12):
@@ -186,7 +208,7 @@ def atomic_save(path, value):
 def load_config(path):
     value = json.loads(private_read(path))
     required = {"label", "status_url", "status_token_file", "sender", "recipient", "smtp_password_file"}
-    if not isinstance(value, dict) or set(value) != required:
+    if not isinstance(value, dict) or set(value) not in (required, required | {RELAY_URL, RELAY_TOKEN}):
         raise WatchdogError("configuration-fields-invalid")
     if not all(isinstance(item, str) and item for item in value.values()):
         raise WatchdogError("configuration-values-invalid")
@@ -195,13 +217,26 @@ def load_config(path):
     url = urllib.parse.urlsplit(value["status_url"])
     if url.scheme != "https" or not url.hostname or url.username or url.password or url.fragment or any(ord(c) < 33 for c in value["status_url"]):
         raise WatchdogError("configuration-url-invalid")
+    if RELAY_URL in value:
+        relay = urllib.parse.urlsplit(value[RELAY_URL])
+        if (relay.scheme != "https" or not relay.hostname or relay.username is not None or relay.password is not None
+                or relay.path != "/api/watchdog/status" or relay.query or relay.fragment
+                or any(ord(c) < 33 for c in value[RELAY_URL]) or value[RELAY_URL] == value["status_url"]):
+            raise WatchdogError("hookrelay-url-invalid")
+        if relay.port == 0:
+            raise WatchdogError("hookrelay-url-invalid")
     for key in ("sender", "recipient"):
         if not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}", value[key]):
             raise WatchdogError("email-address-invalid")
-    for key in ("status_token_file", "smtp_password_file"):
+    credentials = ["status_token_file", "smtp_password_file"]
+    if RELAY_TOKEN in value:
+        credentials.append(RELAY_TOKEN)
+    for key in credentials:
         value[key] = os.path.expanduser(value[key])
         if not os.path.isabs(value[key]):
             raise WatchdogError("absolute-credential-path-required")
+    if len(set(os.path.normpath(value[key]) for key in credentials)) != len(credentials):
+        raise WatchdogError("distinct-credential-paths-required")
     return value
 
 
@@ -258,6 +293,44 @@ def evaluate(payload, now):
         if run["deliveriesFailed"]:
             return observation(False, "monitor-delivery-error", **details)
         return observation(True, "fresh", **details)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return observation(False, "status-schema-invalid")
+
+
+def evaluate_hookrelay(payload, now):
+    try:
+        if type(payload["version"]) is not int or payload["version"] != 1:
+            raise ValueError("version")
+        read_at = timestamp(payload["readAt"])
+        if abs(read_at - now) > CLOCK_SKEW_SECONDS:
+            return observation(False, "response-clock-invalid")
+        if type(payload["intakeReady"]) is not bool or type(payload["alertsEnabled"]) is not bool:
+            raise ValueError("configuration")
+        counts = payload["alerts"]
+        if not isinstance(counts, dict) or set(counts) != set(RELAY_COUNTS):
+            raise ValueError("alerts")
+        details = dict(counts, unreportedRecoveries=payload["unreportedRecoveries"])
+        if any(type(n) is not int or not 0 <= n <= 1e12 for n in details.values()):
+            raise ValueError("counts")
+        sweep = payload["sweep"]
+        if sweep is None:
+            return observation(False, "hookrelay-sweep-unobserved", **details)
+        scheduled = timestamp(sweep["scheduledAt"])
+        completed = timestamp(sweep["completedAt"])
+        if not scheduled <= completed <= read_at or completed > now + CLOCK_SKEW_SECONDS:
+            return observation(False, "run-clock-invalid")
+        details.update(scheduledAt=sweep["scheduledAt"], completedAt=sweep["completedAt"],
+                       ageSeconds=round(max(0, now - scheduled), 3))
+        if now >= scheduled + SWEEP_MAX_AGE_SECONDS:
+            return observation(False, "hookrelay-sweep-stale", **details)
+        for key, reason in RELAY_ALERTS:
+            if counts[key]:
+                return observation(False, reason, **details)
+        if not payload["intakeReady"]:
+            return observation(False, "hookrelay-intake-paused", **details)
+        if not payload["alertsEnabled"]:
+            return observation(False, "hookrelay-alerts-disabled", **details)
+        return observation(True, "hookrelay-fresh", **details)
     except (KeyError, TypeError, ValueError, OverflowError):
         return observation(False, "status-schema-invalid")
 
@@ -346,7 +419,8 @@ def probe(config, clock=time.time, opener=None):
 
     try:
         token = private_read(config["status_token_file"], 4096).strip()
-        if not re.fullmatch(r"[A-Za-z0-9_-]{32,4096}", token):
+        pattern = r"[A-Za-z0-9_-]{32,128}" if config.get("service") == "hookrelay" else r"[A-Za-z0-9_-]{32,4096}"
+        if not re.fullmatch(pattern, token):
             raise WatchdogError("credential-format")
     except (OSError, UnicodeError, WatchdogError):
         return result(False, "status-credential-invalid")
@@ -373,7 +447,8 @@ def probe(config, clock=time.time, opener=None):
             diagnostics["bodyReadMilliseconds"] = round((time.monotonic() - body_started) * 1000, 3)
         if len(body) > MAX_RESPONSE_BYTES:
             return result(False, "status-response-too-large")
-        evaluated = evaluate(json.loads(body.decode("utf-8")), clock())
+        evaluate_status = evaluate_hookrelay if config.get("service") == "hookrelay" else evaluate
+        evaluated = evaluate_status(json.loads(body.decode("utf-8")), clock())
         return result(**evaluated)
     except urllib.error.HTTPError as error:
         try:
@@ -417,7 +492,7 @@ def validate_observation(value, dated=False):
 def validate_incident(value, closed=False):
     if value is None and not closed:
         return
-    optional = {"closedAt", "failureSamples", "evidence"}
+    optional = {"closedAt", "failureSamples", "evidence", "newRecoveries"}
     if not isinstance(value, dict) or not INCIDENT_FIELDS <= set(value) or set(value) - INCIDENT_FIELDS - optional:
         raise WatchdogError("state-invalid")
     if not isinstance(value["id"], str) or not re.fullmatch(r"[a-f0-9]{32}", value["id"]):
@@ -431,6 +506,8 @@ def validate_incident(value, closed=False):
     if value["openedAt"] is None or closed and (value.get("closedAt") is None or value["recoveredAt"] is None):
         raise WatchdogError("state-invalid")
     if "failureSamples" in value and (type(value["failureSamples"]) is not int or not 0 <= value["failureSamples"] <= 1e12):
+        raise WatchdogError("state-invalid")
+    if "newRecoveries" in value and (type(value["newRecoveries"]) is not int or not 0 <= value["newRecoveries"] <= 1e12):
         raise WatchdogError("state-invalid")
     evidence = value.get("evidence", {})
     if not isinstance(evidence, dict) or set(evidence) - EVIDENCE_KEYS:
@@ -483,7 +560,9 @@ def load_state(path):
                 sample["ageSeconds"] = 0
         if isinstance(value["incident"], dict):
             value["incident"].setdefault("evidence", {"firstFailure": None})
-    if set(value) != set(initial_state()):
+    if "recoveryCursor" in value and (type(value["recoveryCursor"]) is not int or not 0 <= value["recoveryCursor"] <= 1e12):
+        raise WatchdogError("state-invalid")
+    if set(value) - {"recoveryCursor"} != set(initial_state()):
         raise WatchdogError("state-invalid")
     for key in ("failures", "successes"):
         if type(value[key]) is not int or not 0 <= value[key] <= max(FAILURE_THRESHOLD, RECOVERY_THRESHOLD):
@@ -510,10 +589,15 @@ def load_state(path):
             raise WatchdogError("state-invalid")
         if not isinstance(pending["id"], str) or not re.fullmatch(r"[a-f0-9]{32}", pending["id"]):
             raise WatchdogError("state-invalid")
-        if pending["kind"] not in ("HEARTBEAT", "PROBLEM", "RECOVERY", "REMINDER") or not finite_number(pending["createdAt"], 1e11):
+        if not isinstance(pending["kind"], str) or pending["kind"] not in MAIL_EVENTS or not finite_number(pending["createdAt"], 1e11):
             raise WatchdogError("state-invalid")
         validate_incident(pending["incident"])
         validate_observation(pending["observation"])
+        if not pending["observation"] or (pending["kind"] == "SUMMARY" and not pending["observation"].get("newRecoveries")):
+            raise WatchdogError("state-invalid")
+        needs_incident = pending["kind"] in ("PROBLEM", "REMINDER", "RECOVERY")
+        if needs_incident != bool(pending["incident"]) or needs_incident != bool(value["incident"]):
+            raise WatchdogError("state-invalid")
     return value
 
 
@@ -578,7 +662,7 @@ def update_evidence(incident, result, now):
 def public_incident(incident):
     if incident is None:
         return None
-    result = {key: incident[key] for key in ("id", "openedAt", "problemSentAt", "lastAlertAt", "recoveredAt", "closedAt", "failureSamples") if key in incident}
+    result = {key: incident[key] for key in ("id", "openedAt", "problemSentAt", "lastAlertAt", "recoveredAt", "closedAt", "failureSamples", "newRecoveries") if key in incident}
     result["reason"] = safe_observation(incident)["reason"]
     result["evidence"] = {}
     for key in ("lastHealthy", "firstFailure", "worstFailure", "latestFailure", "latestObservation", "recovery"):
@@ -593,10 +677,17 @@ def public_incident(incident):
 
 
 def read_diagnostics(directory, now=None):
+    report = service_report(directory, "state.json", now)
+    if os.path.lexists(os.path.join(directory, RELAY_STATE)):
+        report["hookrelay"] = service_report(directory, RELAY_STATE, now)
+    return report
+
+
+def service_report(directory, filename, now):
     entry = os.lstat(directory)
     if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.getuid() or entry.st_mode & 0o077:
         raise WatchdogError("private-directory-required")
-    path = os.path.join(directory, "state.json")
+    path = os.path.join(directory, filename)
     if not os.path.exists(path):
         raise WatchdogError("state-unobserved")
     state = load_state(path)
@@ -614,7 +705,7 @@ def read_diagnostics(directory, now=None):
                           "recoveryStableSeconds": RECOVERY_STABLE_SECONDS}}
 
 
-def advance(previous, result, now):
+def advance(previous, result, now, heartbeat=True):
     state = copy.deepcopy(previous)
     result = safe_observation(result)
     last = state["lastCheckAt"]
@@ -629,11 +720,20 @@ def advance(previous, result, now):
             state["incident"].setdefault("evidence", {}).pop("recovery", None)
         if state["pending"] and state["pending"]["kind"] == "RECOVERY":
             state["pending"] = None
+    # Only baseline after a validated response. Transport failures must preserve the cursor
+    recovered = result.get("unreportedRecoveries")
+    if recovered is not None:
+        delta = recovered - state.get("recoveryCursor", recovered)
+        state["recoveryCursor"] = recovered
+        if delta > 0:
+            result["newRecoveries"] = delta
     record_sample(state, result, now, now - last if last is not None else None)
     state["lastCheckAt"] = now
     state["lastObservation"] = result
     incident = state["incident"]
     pending = state["pending"]
+    if not heartbeat and pending and pending["kind"] == "HEARTBEAT":
+        state["pending"] = None
     if result["healthy"]:
         state["successes"] = min(RECOVERY_THRESHOLD, state["successes"] + 1)
         state["failures"] = 0
@@ -664,22 +764,33 @@ def advance(previous, result, now):
             incident["reason"] = result["reason"]
             incident.setdefault("evidence", {}).pop("recovery", None)
             update_evidence(incident, result, now)
-        elif state["failures"] >= FAILURE_THRESHOLD:
+        elif state["failures"] >= FAILURE_THRESHOLD or result["reason"] in RELAY_IMMEDIATE:
             incident = {"id": uuid.uuid4().hex, "openedAt": state["firstFailureAt"], "reason": result["reason"],
                         "problemSentAt": None, "lastAlertAt": None, "recoveredAt": None,
-                        "failureSamples": 1, "evidence": {"firstFailure": state["firstFailureObservation"],
+                        "failureSamples": state["failures"] - 1, "evidence": {"firstFailure": state["firstFailureObservation"],
                         "worstFailure": state["firstFailureObservation"], "lastHealthy": state["lastHealthyObservation"]}}
             update_evidence(incident, result, now)
             state["incident"] = incident
     kind = None
     if incident:
+        if state["pending"] and state["pending"]["kind"] == "SUMMARY":
+            result["newRecoveries"] = result.get("newRecoveries", 0) + state["pending"]["observation"]["newRecoveries"]
+            state["pending"] = None
+        if result.get("newRecoveries"):
+            incident["newRecoveries"] = incident.get("newRecoveries", 0) + result["newRecoveries"]
+            if state["pending"]:
+                state["pending"]["incident"]["newRecoveries"] = incident["newRecoveries"]
         if incident["recoveredAt"] is not None:
             kind = "RECOVERY"
         elif incident["problemSentAt"] is None:
             kind = "PROBLEM"
         elif not result["healthy"] and now - incident["lastAlertAt"] >= REMINDER_SECONDS:
             kind = "REMINDER"
-    elif state["successes"] >= RECOVERY_THRESHOLD and (state["lastHeartbeatAt"] is None or now - state["lastHeartbeatAt"] >= HEARTBEAT_SECONDS):
+    elif result.get("newRecoveries"):
+        kind = "SUMMARY"
+        if state["pending"] and state["pending"]["kind"] == "SUMMARY":
+            state["pending"]["observation"]["newRecoveries"] += result["newRecoveries"]
+    elif heartbeat and state["successes"] >= RECOVERY_THRESHOLD and (state["lastHeartbeatAt"] is None or now - state["lastHeartbeatAt"] >= HEARTBEAT_SECONDS):
         kind = "HEARTBEAT"
     if state["pending"] is None and kind:
         state["pending"] = {"id": uuid.uuid4().hex, "kind": kind, "createdAt": now,
@@ -698,7 +809,7 @@ def acknowledge(state, event, now):
         state["incidents"].append(closed)
         prune_history(state, now)
         state["incident"] = None
-    else:
+    elif event["kind"] != "SUMMARY":
         if state["incident"]["problemSentAt"] is None:
             state["incident"]["problemSentAt"] = now
         state["incident"]["lastAlertAt"] = now
@@ -737,6 +848,8 @@ def mail_reason(result):
             explanation += " Redirects are not followed."
         return explanation
     description = REASON_DESCRIPTIONS[reason].format(freshness=mail_duration(MAX_AGE_SECONDS),
+                                                    sweep_limit=mail_duration(SWEEP_MAX_AGE_SECONDS),
+                                                    probe_limit=mail_duration(PAIRED_HTTP_SECONDS),
                                                     clock_skew=mail_duration(CLOCK_SKEW_SECONDS),
                                                     timeout=mail_duration(HTTP_TIMEOUT_SECONDS),
                                                     maximum_kib=MAX_RESPONSE_BYTES / 1024)
@@ -753,6 +866,12 @@ def mail_message(config, event):
     message["Date"] = email.utils.format_datetime(datetime.datetime.fromtimestamp(event["createdAt"], UTC))
     message["Message-ID"] = "<watchdog-" + event["id"] + "@gmail.com>"
     title, color = MAIL_EVENTS[event["kind"]]
+    relay = config.get("service") == "hookrelay"
+    paired = config.get("heartbeatRelay") if event["kind"] == "HEARTBEAT" else None
+    if relay:
+        title = title.replace("Monitor", "Hookrelay")
+    elif paired:
+        title = "Endpoint Monitor and Hookrelay healthy"
     message["Subject"] = "[" + config["label"] + "] " + event["kind"] + ": " + title
     incident = event["incident"]
     result = safe_observation(event["observation"])
@@ -764,15 +883,23 @@ def mail_message(config, event):
             reason = failure
         elif not result["healthy"] and result["reason"] == reason["reason"]:
             reason = result
+    if event["kind"] == "SUMMARY":
+        reason = observation(True, "hookrelay-recovered-unreported")
     summary = mail_reason(reason)
     if event["kind"] == "RECOVERY":
-        summary = "The monitor has remained healthy for at least " + mail_duration(RECOVERY_STABLE_SECONDS) + ". Recovery is confirmed."
+        subject = "Hookrelay" if relay else "The monitor"
+        summary = subject + " has remained healthy for at least " + mail_duration(RECOVERY_STABLE_SECONDS) + ". Recovery is confirmed."
     elif event["kind"] == "REMINDER":
         summary = "The incident is still open. " + summary
     paragraphs = [summary]
     if incident and event["kind"] == "RECOVERY" and incident["problemSentAt"] is None:
         paragraphs.append("Recovered before an outage email was acknowledged; this is the outage summary.")
     sections = []
+    if paired:
+        paragraphs.append(mail_reason(paired))
+        sections.append(("Hookrelay", [("Sweep scheduled", mail_time(timestamp(paired["scheduledAt"]))),
+                                      ("Sweep completed", mail_time(timestamp(paired["completedAt"]))),
+                                      ("Pending alerts", str(paired["pending"]))]))
     if incident:
         if event["kind"] == "RECOVERY":
             sections.append(("Previous problem", [("Explanation", mail_reason(reason))]))
@@ -784,6 +911,8 @@ def mail_message(config, event):
         worst = safe_observation(incident.get("evidence", {}).get("worstFailure") or {})
         if "ageSeconds" in worst:
             rows.append(("Worst recorded run age", mail_duration(worst["ageSeconds"])))
+        if incident.get("newRecoveries"):
+            rows.append(("Recoveries without confirmed alerts", str(incident["newRecoveries"])))
         sections.append(("Incident", rows))
     rows = [("Observed", mail_time(event["createdAt"]))]
     for key, label in (("scheduledAt", "Run scheduled"), ("startedAt", "Run started"),
@@ -800,7 +929,14 @@ def mail_message(config, event):
                        ("deliveriesFailed", "Failed alert deliveries"), ("httpStatus", "HTTP status")):
         if key in result:
             rows.append((label, str(result[key])))
-    sections.append(("Observation", rows))
+    for key, label in (("selfExcluded", "Excluded alert routes"), ("permanent", "Rejected alerts"),
+                       ("retryFailed", "Failed alert retries"), ("overdue", "Overdue alerts"),
+                       ("pending", "Pending alerts")):
+        if result.get(key):
+            rows.append((label, str(result[key])))
+    if not incident and result.get("newRecoveries"):
+        rows.append(("Recoveries without confirmed alerts", str(result["newRecoveries"])))
+    sections.append(("Endpoint Monitor" if paired else "Observation", rows))
     rows = [("Reason code", reason["reason"])]
     if result["reason"] != reason["reason"]:
         rows.append(("Observation code", result["reason"]))
@@ -814,6 +950,8 @@ def mail_message(config, event):
     footer = ["This independent observer checks monitor execution and delivery errors; it does not repeat individual target alerts.",
               "Recovery requires " + mail_duration(RECOVERY_STABLE_SECONDS) + " of stable observed health. Healthy heartbeats are sent daily.",
               "A missing heartbeat can indicate a watchdog, hosting, or mail failure."]
+    if relay or paired:
+        footer[0] = "The observer checks scheduled execution and operational alert delivery. Review details in the protected health dashboard."
     lines = [config["label"], title, ""] + paragraphs
     for heading, rows in sections:
         lines += ["", heading] + [label + ": " + value for label, value in rows]
@@ -822,7 +960,7 @@ def mail_message(config, event):
     content = ['<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>',
                '<body style="margin:0;padding:24px 12px;background:#f2f4f7;color:#101828;font-family:Arial,sans-serif;line-height:1.5">',
                '<div style="max-width:640px;margin:0 auto;background:#fff;border:1px solid #d0d5dd;border-radius:12px;padding:24px">',
-               '<p style="margin:0;color:#475467;font-size:14px">Independent Endpoint Monitor watchdog</p>',
+               '<p style="margin:0;color:#475467;font-size:14px">Independent service watchdog</p>',
                '<p style="margin:12px 0 4px;font-size:14px;font-weight:bold">' + html.escape(config["label"]) + '</p>',
                '<h1 style="margin:0 0 16px;font-size:26px;color:' + color + '">' + html.escape(title) + '</h1>']
     content += ['<p>' + html.escape(paragraph) + '</p>' for paragraph in paragraphs]
@@ -895,6 +1033,89 @@ def failure_details(error):
     return result
 
 
+class ServiceDeadline(WatchdogError):
+    pass
+
+
+@contextmanager
+def service_budget(seconds):
+    # Keep the enclosing process deadline while bounding each network operation
+    def expired(signum, frame):
+        raise ServiceDeadline("service-timeout")
+
+    remaining, interval = signal.getitimer(signal.ITIMER_REAL)
+    if remaining and remaining <= seconds:
+        yield
+        return
+    started = time.monotonic()
+    original = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, original)
+        if remaining:
+            signal.setitimer(signal.ITIMER_REAL, max(0.001, remaining - (time.monotonic() - started)), interval)
+
+
+def observe_services(config, observe=probe, clock=time.time):
+    if RELAY_URL not in config:
+        return [("monitor", config, observe(config), clock())]
+    relay = dict(config, service="hookrelay", status_url=config[RELAY_URL], status_token_file=config[RELAY_TOKEN])
+    observations = []
+    for service, settings in (("hookrelay", relay), ("monitor", dict(config, service="monitor"))):
+        try:
+            with service_budget(PAIRED_HTTP_SECONDS):
+                result = observe(settings)
+        except ProcessDeadline:
+            raise
+        except ServiceDeadline:
+            result = observation(False, "paired-probe-timeout")
+        except Exception as error:
+            result = observation(False, "unknown-error", errorType=type(error).__name__)
+        observations.append((service, settings, safe_observation(result), clock()))
+    return observations
+
+
+def check_services(config, observe=probe):
+    checked = {service: result for service, _, result, _ in observe_services(config, observe)}
+    if RELAY_URL not in config:
+        return checked["monitor"]
+    return dict(checked, healthy=all(result["healthy"] for result in checked.values()))
+
+
+def submit_pending(config, state, path, log, run_id, notify, clock):
+    event = state["pending"]
+    service = config.get("service", "monitor")
+    if event["kind"] == "HEARTBEAT" and config.get("heartbeatRelay"):
+        # Retry with matching evidence from this pass. Preserve the durable intent and Message-ID
+        event = dict(event, createdAt=state["lastCheckAt"], observation=state["lastObservation"])
+    started = time.monotonic()
+    try:
+        if RELAY_URL in config:
+            with service_budget(PAIRED_SMTP_SECONDS):
+                timings = notify(config, event)
+        else:
+            timings = notify(config, event)
+    except ProcessDeadline:
+        raise
+    except Exception as error:
+        daily_entry(state, clock())["notificationsFailed"] += 1
+        atomic_save(path, state)
+        emit(log, run_id, "notification-failed", service=service, kind=event["kind"], eventId=event["id"],
+             notificationElapsedMilliseconds=round((time.monotonic() - started) * 1000, 3),
+             smtpCode=getattr(error, "smtp_code", None), **failure_details(error))
+        return False
+    acknowledge(state, event, clock())
+    atomic_save(path, state)
+    safe_timings = {key: timings[key] for key in ("smtpConnectMilliseconds", "smtpAuthenticationMilliseconds", "smtpSubmissionMilliseconds")
+                    if isinstance(timings, dict) and finite_number(timings.get(key))}
+    emit(log, run_id, "notification-accepted", service=service, kind=event["kind"], eventId=event["id"],
+         notificationElapsedMilliseconds=round((time.monotonic() - started) * 1000, 3), **safe_timings)
+    return True
+
+
 def run_once(config, directory, log, clock=time.time, observe=probe, notify=send_mail):
     run_id = uuid.uuid4().hex
     started = time.monotonic()
@@ -902,47 +1123,65 @@ def run_once(config, directory, log, clock=time.time, observe=probe, notify=send
         if not acquired:
             emit(log, run_id, "overlap-skipped")
             return {"event": "overlap-skipped"}, 0
-        state_path = os.path.join(directory, "state.json")
-        state = load_state(state_path)
-        result = observe(config)
-        sampled_at = clock()
-        gap = sampled_at - state["lastCheckAt"] if state["lastCheckAt"] is not None else None
-        state, changed = advance(state, result, sampled_at)
-        if not changed:
-            daily_entry(state, clock())["skipped"] += 1
-            atomic_save(state_path, state)
-            emit(log, run_id, "check-skipped", reason="minimum-sample-spacing", sampleGapSeconds=gap)
-            return {"event": "check-skipped"}, 0
-        atomic_save(state_path, state)
-        event = state["pending"]
-        mail_failed = False
-        if event:
-            submission_started = time.monotonic()
+        paired = RELAY_URL in config
+        summaries = {}
+        pending = []
+        heartbeat_relay = None
+        failed = False
+        for service, settings, result, sampled_at in observe_services(config, observe, clock):
+            relay = service == "hookrelay"
+            path = os.path.join(directory, RELAY_STATE if relay else "state.json")
             try:
-                mail_timings = notify(config, event)
+                state = load_state(path)
+                gap = sampled_at - state["lastCheckAt"] if state["lastCheckAt"] is not None else None
+                allow_heartbeat = not paired or (not relay and heartbeat_relay is not None)
+                state, changed = advance(state, result, sampled_at, heartbeat=allow_heartbeat)
+                if not changed:
+                    daily_entry(state, clock())["skipped"] += 1
+                    atomic_save(path, state)
+                    summaries[service] = {"event": "check-skipped"}
+                    emit(log, run_id, "check-skipped", service=service, reason="minimum-sample-spacing", sampleGapSeconds=gap)
+                    continue
+                atomic_save(path, state)
+                if relay and state["successes"] >= RECOVERY_THRESHOLD and not state["incident"] and not state["pending"]:
+                    heartbeat_relay = result
+                if state["pending"]:
+                    if allow_heartbeat and paired:
+                        settings = dict(settings, heartbeatRelay=heartbeat_relay)
+                    pending.append((service, settings, state, path))
+                failed |= not result["healthy"]
+                summaries[service] = {
+                    "event": "check-completed", "healthy": result["healthy"], "reason": result["reason"],
+                    "failures": state["failures"], "successes": state["successes"], "notificationPending": state["pending"] is not None,
+                    "sampleGapSeconds": gap, "sampleGapExceeded": gap is not None and gap > MAX_SAMPLE_GAP_SECONDS,
+                    "incidentId": state["incident"]["id"] if state["incident"] else None, "observation": safe_observation(result)}
             except ProcessDeadline:
                 raise
             except Exception as error:
-                mail_failed = True
-                daily_entry(state, clock())["notificationsFailed"] += 1
-                atomic_save(state_path, state)
-                emit(log, run_id, "notification-failed", kind=event["kind"], eventId=event["id"],
-                     notificationElapsedMilliseconds=round((time.monotonic() - submission_started) * 1000, 3),
-                     smtpCode=getattr(error, "smtp_code", None), **failure_details(error))
-            else:
-                acknowledge(state, event, clock())
-                atomic_save(state_path, state)
-                timings = {key: mail_timings[key] for key in ("smtpConnectMilliseconds", "smtpAuthenticationMilliseconds", "smtpSubmissionMilliseconds")
-                           if isinstance(mail_timings, dict) and finite_number(mail_timings.get(key))}
-                emit(log, run_id, "notification-accepted", kind=event["kind"], eventId=event["id"],
-                     notificationElapsedMilliseconds=round((time.monotonic() - submission_started) * 1000, 3), **timings)
-        summary = {"event": "check-completed", "healthy": result["healthy"], "reason": result["reason"],
-                   "failures": state["failures"], "successes": state["successes"], "notificationPending": state["pending"] is not None,
-                   "elapsedMs": round((time.monotonic() - started) * 1000), "sampleGapSeconds": gap,
-                   "sampleGapExceeded": gap is not None and gap > MAX_SAMPLE_GAP_SECONDS,
-                   "incidentId": state["incident"]["id"] if state["incident"] else None, "observation": safe_observation(result)}
-        emit(log, run_id, **summary)
-        return summary, 0 if result["healthy"] and not mail_failed else 1
+                if not paired:
+                    raise
+                failed = True
+                summaries[service] = {"event": "state-failed", "healthy": False, **failure_details(error)}
+                emit(log, run_id, service=service, **summaries[service])
+
+        # Both notification intents are durable before either SMTP call
+        for service, settings, state, path in pending:
+            try:
+                accepted = submit_pending(settings, state, path, log, run_id, notify, clock)
+                failed |= not accepted
+                summaries[service]["notificationPending"] = not accepted
+            except ProcessDeadline:
+                raise
+            except Exception as error:
+                if not paired:
+                    raise
+                failed = True
+                emit(log, run_id, "notification-state-failed", service=service, **failure_details(error))
+        for service, summary in summaries.items():
+            if summary["event"] == "check-completed":
+                summary["elapsedMs"] = round((time.monotonic() - started) * 1000)
+                emit(log, run_id, service=service, **summary)
+        return (summaries if paired else summaries["monitor"]), 1 if failed else 0
 
 
 def default_path(variable, fallback):
@@ -954,7 +1193,7 @@ def deadline(signum, frame):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Check Endpoint Monitor from independent Unix hosting and send Gmail alerts.", epilog="Requires Python 3.6+ with SSL and Unix flock, SIGALRM, and cron for run/check. Config is private JSON: label, status_url (HTTPS), status_token_file, sender, recipient (plain ASCII email addresses), smtp_password_file. Credential paths must be absolute or start with ~. Prefer native Gmail addresses for provider independence. run stores private state and rotating JSON logs; check makes no durable writes and sends no mail. report reads bounded private state without configuration, credentials, network, logs, or state writes: up to 128 closed incidents and 90 daily aggregates retained for 90 days. Exit: 0 healthy/skipped/report success, 1 unhealthy/runtime/delivery/report failure, 2 invalid configuration/usage, 3 missing platform dependency. See watchdog/README.md for installation and timing.")
+    parser = argparse.ArgumentParser(description="Check Endpoint Monitor and optionally Hookrelay from independent Unix hosting and send Gmail alerts.", epilog="Requires Python 3.6+ with SSL and Unix flock, SIGALRM, and cron for run/check. Config is private JSON: label, status_url (HTTPS), status_token_file, sender, recipient (plain ASCII email addresses), smtp_password_file. To also monitor Hookrelay, supply both hookrelay_status_url (HTTPS /api/watchdog/status) and hookrelay_status_token_file (dedicated 32-128 character base64url token). Credential paths must be distinct and absolute or start with ~. Prefer native Gmail addresses for provider independence. run stores private state and rotating JSON logs; check makes no durable writes and sends no mail. report reads bounded private state without configuration, credentials, network, logs, or state writes: up to 128 closed incidents and 90 daily aggregates retained per service for 90 days. Exit: 0 healthy/skipped/report success, 1 unhealthy/runtime/delivery/report failure, 2 invalid configuration/usage, 3 missing platform dependency. See watchdog/README.md for installation and timing.")
     parser.add_argument("command", choices=("check", "run", "report"))
     parser.add_argument("-c", "--config", default=os.path.join(default_path("XDG_CONFIG_HOME", "~/.config"), "config.json"), help="private configuration JSON path")
     parser.add_argument("-s", "--state-dir", default=default_path("XDG_STATE_HOME", "~/.local/state"), help="private state/log directory for run")
@@ -986,7 +1225,7 @@ def main(argv=None):
     signal.alarm(PROCESS_TIMEOUT_SECONDS)
     try:
         if args.command == "check":
-            result = probe(config)
+            result = check_services(config)
             code = 0 if result["healthy"] else 1
         else:
             result, code = run_once(config, os.path.abspath(os.path.expanduser(args.state_dir)), log)

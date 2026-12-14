@@ -6,7 +6,7 @@ Use a native Gmail sender and native Gmail recipient to avoid custom-domain auth
 
 ## Behavior
 
-Run once a minute. Two consecutive unhealthy observations open an incident. Recovery requires at least two healthy observations spanning five minutes of stable observed health; any unhealthy observation restarts that window and keeps the same incident open. Samples less than 45 seconds apart do not advance health counters. A gap longer than three minutes resets consecutive-sample counters and recovery stability. Ongoing incidents produce hourly reminders, and healthy operation produces a daily heartbeat. The first heartbeat follows the second healthy sample when no incident is open.
+Run once a minute. Two consecutive unhealthy Endpoint Monitor observations open an incident. Recovery requires at least two healthy observations spanning five minutes of stable observed health; any unhealthy observation restarts that window and keeps the same incident open. Samples less than 45 seconds apart do not advance health counters. A gap longer than three minutes resets consecutive-sample counters and recovery stability. Ongoing incidents produce hourly reminders, and healthy operation produces a daily heartbeat. The first heartbeat follows the second healthy sample when no incident is open.
 
 HTTP success is insufficient. The observer validates the response time, scheduled/start/completion timestamps, the one-minute cadence and three-minute freshness deadline, enabled monitoring and delivery, nonempty targets, matching configuration evidence, and phase/delivery error counts. It ages deadlines using its own clock, tolerates up to 30 seconds of clock skew, and fails closed on redirects, malformed data, oversized responses, TLS errors, or failed requests. Keep host clocks synchronized. Individual failed target probes remain the primary monitor's responsibility.
 
@@ -18,9 +18,39 @@ Emails include matching HTML and plain text alternatives. Each problem or remind
 
 HTTP reads have a ten-second socket timeout and a 512 KiB body cap; SMTP uses a fifteen-second socket timeout. The process has a 45-second signal deadline, and cron should also use the external timeout below to bound stalled system calls. A nonblocking lock prevents overlapping execution. Credentials/configuration must be regular, owner-readable-only files; state and logs live in an owner-only directory. JSON logs rotate at 256 KiB with three backups and contain fixed reasons, correlation IDs, counts, timings, and notification outcomes, never tokens or status bodies. Log retention depends on event volume; the bounded incident and daily evidence below survives log rotation.
 
+## Optional Hookrelay failover
+
+The observer can poll Hookrelay directly through a separate read-only credential. Gmail submission remains on the observer. The same cron job checks both services and keeps a single daily heartbeat. Keep the existing monitor-only configuration to disable this extension.
+
+Apply Hookrelay's watchdog migration, enable its operations destinations and install a dedicated random `HOOKRELAY_STATUS_TOKEN`. Store the same 32-byte random value in unpadded base64url form in an owner-only `hookrelay-status-token` file. Wait for the relay to complete a scheduled pass. Add both of these fields to the private JSON configuration, replacing the reserved example host.
+
+```json
+{
+  "hookrelay_status_url": "https://relay.example.com/api/watchdog/status",
+  "hookrelay_status_token_file": "~/.config/endpoint-monitor-watchdog/hookrelay-status-token"
+}
+```
+
+Use distinct credential files. The observer sends the Hookrelay bearer only to the configured HTTPS status path and refuses redirects. Run `check` to inspect `monitor`, `hookrelay` and their combined `healthy` result without sending email. The observer reads aggregate evidence only. It needs no operator access, webhook URLs or payloads.
+
+| Hookrelay observation | Action |
+| --- | --- |
+| Operational alert delivered, cooling down or waiting for its first retry | Leave notification to Hookrelay. |
+| Every destination implicated, permanent rejection, failed retry or overdue alert | Open an email incident on the first valid observation. The relay marks an attempt overdue after seven minutes, including scheduling tolerance. |
+| Last completed sweep scheduled at least twelve minutes ago | Open an email incident on that observation, even if HTTP responds. |
+| Unreachable, invalid, unconfigured or missing sweep evidence | Open an incident after two consecutive bad samples. |
+| New automatic recoveries without a confirmed alert at closure | Send one summary or include the count with an ongoing incident. |
+| Five minutes of stable recovery | Send a recovery email for that service. |
+
+The first validated response establishes a baseline for the cumulative recovery counter. A decrease establishes a new baseline. Later increases survive temporary read failures and restarts. A send in flight when the signal closes may still succeed. Idle destinations remain untested until a delivery occurs. A failure that prevents all recording can only be detected if a probe or a sweep deadline observes it.
+
+Each service has its own state, pending mail and hourly reminders. The paired job budgets nine seconds per HTTP request and eleven per SMTP submission within the process deadline. Both observations and pending notifications are saved before attempting mail. A timed-out operation for one service leaves time for the other. The combined heartbeat requires fresh healthy samples from both services with no open incident. To stop relay checks, remove both optional fields together and preserve the relay state for diagnostics.
+
 ## Diagnostic evidence
 
 Run `python3 endpoint_monitor_watchdog.py report` on the observer host to read JSON evidence without configuration, credentials, network requests, mail, lock creation, or file writes. Use `-s`/`--state-dir` for a nondefault state directory. An absent state file returns a `state-unobserved` runtime error rather than an empty healthy history.
+
+With relay monitoring enabled, `hookrelay-state.json` retains its own evidence alongside `state.json`. The report includes that history under `hookrelay` whenever the file exists, including after disabling the check. Each service has its own retention limits.
 
 The report includes the last observation, open incident, pending notification identity, closed incidents, daily aggregates, and retention bounds. Each incident preserves the last healthy sample before failure, first and latest failure, worst failure by run age and HTTP duration, latest observation, and stable recovery. Existing incident and notification IDs survive the state upgrade. Reports from a legacy state cannot reconstruct evidence that the old observer did not store.
 
@@ -28,7 +58,7 @@ Closed incidents are retained for up to 90 days with a cap of 128; daily aggrega
 
 Observation diagnostics distinguish scheduled age, scheduler delay, and actual execution duration using the monitor's scheduled/start/completion timestamps. Correlate optional monitor run IDs and validated `CF-Ray` identifiers with Workers logs. HTTPS diagnostics record DNS, TCP, TLS, response-header, body-read, and total HTTP timings when those phases are reached; a failed phase can have a timing without a completed request. `dns-error`, `tls-error`, `http-timeout`, and `http-network-error` distinguish transport failures without retaining exception text. SMTP logs record total submission time and successful connection/authentication/submission phase timings. SMTP acceptance still does not prove inbox receipt.
 
-The freshness deadline remains three minutes from scheduled time. A run starting late does not become fresh merely because it completes. A recent successful `/healthz` or HTTP status request does not establish scheduled execution. Investigate stale evidence alongside scheduler delay, execution duration, missing completion, phase errors, and provider incidents before changing grace periods.
+Endpoint Monitor's freshness deadline remains three minutes from scheduled time. A run starting late does not become fresh merely because it completes. A recent successful `/healthz` or HTTP status request does not establish scheduled execution. Investigate stale evidence alongside scheduler delay, execution duration, missing completion, phase errors, and provider incidents before changing grace periods.
 
 State version 2 is written on the next `run`; reading a version-1 state migrates only the in-memory representation. Pending mail and incident context remain intact. Older observer versions cannot read version-2 state. Preserve a private pre-upgrade state copy when a rollback to older code is required; do not delete state or overwrite newer notification context as a routine recovery step.
 

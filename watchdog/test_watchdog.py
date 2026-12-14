@@ -282,6 +282,15 @@ class MailTests(unittest.TestCase):
                  "http-404": "Not Found", "http-429": "Too Many Requests",
                  "http-500": "Internal Server Error", "http-503": "Service Unavailable",
                  "http-599": "unrecognized status code"}
+        cases.update({
+            "hookrelay-fresh": "fresh sweep evidence", "hookrelay-intake-paused": "Check the recovery key",
+            "hookrelay-alerts-disabled": "enabled operational alert configuration",
+            "hookrelay-sweep-unobserved": "no completed maintenance sweep",
+            "hookrelay-sweep-stale": "12 minutes", "hookrelay-self-excluded": "only alert route",
+            "hookrelay-rejected": "rejected the request", "hookrelay-retry-failed": "after a retry",
+            "hookrelay-overdue": "retry is overdue", "hookrelay-recovered-unreported": "before confirming",
+            "paired-probe-timeout": "9 seconds",
+        })
         self.assertEqual(w.REASONS - set(cases), set())
         for reason, explanation in cases.items():
             with self.subTest(reason=reason):
@@ -631,6 +640,231 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn(b"status-credential-invalid", result.stdout)
             self.assertFalse(os.path.exists(os.path.join(self.directory, "state.json")))
+
+
+def relay_payload(now=NOW, age=60, recoveries=0, **alerts):
+    counts = dict(selfExcluded=0, permanent=0, retryFailed=0, overdue=0, pending=0)
+    counts.update(alerts)
+    return {"version": 1, "readAt": timestamp(now), "intakeReady": True, "alertsEnabled": True,
+            "sweep": {"scheduledAt": timestamp(now - age), "completedAt": timestamp(now - age + 1)},
+            "alerts": counts, "unreportedRecoveries": recoveries}
+
+
+class HookrelayTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = pathlib.Path(temporary.name)
+        self.config = dict(config(), hookrelay_status_url="https://relay.example.com/api/watchdog/status",
+                           hookrelay_status_token_file=str(self.directory / "separate-token"))
+        self.log = logging.Logger("test")
+        self.stream = io.StringIO()
+        self.log.addHandler(logging.StreamHandler(self.stream))
+        self.mail = []
+        self.now = NOW
+
+    def capture(self, settings, event):
+        self.mail.append((settings["service"], event["kind"], event["id"], w.mail_message(settings, event)))
+
+    def sample(self, relay=None, monitor=None, notify=None):
+        def observe(settings):
+            if settings["service"] == "hookrelay":
+                self.assertEqual(settings["status_token_file"], self.config[w.RELAY_TOKEN])
+                return relay or w.evaluate_hookrelay(relay_payload(self.now), self.now)
+            return monitor or w.evaluate(payload(self.now), self.now)
+        result = w.run_once(self.config, self.directory, self.log, clock=lambda: self.now, observe=observe, notify=notify or self.capture)
+        self.now += 60
+        return result
+
+    def test_credentials_are_paired_and_distinct(self):
+        path = self.directory / "settings.json"
+        w.atomic_save(path, self.config)
+        self.assertEqual(w.load_config(path), self.config)
+        for wrong in (None, "", self.config["status_token_file"], self.config["smtp_password_file"], "relative"):
+            invalid = dict(self.config)
+            if wrong is None:
+                del invalid[w.RELAY_TOKEN]
+            else:
+                invalid[w.RELAY_TOKEN] = wrong
+            w.atomic_save(path, invalid)
+            with self.assertRaises(w.WatchdogError):
+                w.load_config(path)
+        for url in ("http://bad.example.org/api/watchdog/status", "https://user@bad.example.org/api/watchdog/status",
+                    "https://bad.example.org/other", self.config[w.RELAY_URL] + "?secret=private"):
+            w.atomic_save(path, dict(self.config, hookrelay_status_url=url))
+            with self.assertRaises(w.WatchdogError):
+                w.load_config(path)
+
+    def test_status_contract_and_local_deadline(self):
+        for name, reason in w.RELAY_ALERTS:
+            with self.subTest(name=name):
+                result = w.evaluate_hookrelay(relay_payload(**{name: 2}), NOW)
+                self.assertEqual(result["reason"], reason)
+                state, _ = w.advance(w.initial_state(), result, NOW)
+                self.assertEqual(state["pending"]["kind"], "PROBLEM")
+                self.assertEqual(state["incident"]["failureSamples"], 1)
+        self.assertTrue(w.evaluate_hookrelay(relay_payload(age=719, pending=1), NOW)["healthy"])
+        self.assertEqual(w.evaluate_hookrelay(relay_payload(age=720), NOW)["reason"], "hookrelay-sweep-stale")
+        delayed = relay_payload(age=800)
+        delayed["sweep"]["completedAt"] = timestamp(NOW)
+        self.assertEqual(w.evaluate_hookrelay(delayed, NOW)["reason"], "hookrelay-sweep-stale")
+        for fields, reason in (({"alertsEnabled": False}, "hookrelay-alerts-disabled"),
+                               ({"intakeReady": False}, "hookrelay-intake-paused"),
+                               ({"sweep": None}, "hookrelay-sweep-unobserved")):
+            self.assertEqual(w.evaluate_hookrelay(dict(relay_payload(), **fields), NOW)["reason"], reason)
+        for entry in (None, [], {}, dict(relay_payload(), version=True), dict(relay_payload(), alerts={}),
+                      dict(relay_payload(), intakeReady=1), relay_payload(pending=False), relay_payload(overdue=-1),
+                      relay_payload(permanent=1.25), relay_payload(recoveries=-1), relay_payload(age=-1),
+                      dict(relay_payload(), readAt=timestamp(NOW - 31))):
+            self.assertFalse(w.evaluate_hookrelay(entry, NOW)["healthy"])
+
+    def test_probe_uses_separate_token_and_discards_untrusted_data(self):
+        path = pathlib.Path(self.config[w.RELAY_TOKEN])
+        path.write_text("r" * 43)
+        path.chmod(0o600)
+        headers = email.message.Message()
+        headers["Content-Type"] = "application/json"
+        seen = []
+        class Response(io.BytesIO):
+            status = 200
+        class Opener:
+            def open(self, request, timeout):
+                seen.append((request.full_url, request.get_header("Authorization")))
+                response = Response(json.dumps(dict(relay_payload(selfExcluded=1), extra="untrusted")).encode())
+                response.headers = headers
+                return response
+        def observe(settings):
+            if settings["service"] == "monitor":
+                return GOOD
+            return w.probe(settings, clock=lambda: NOW, opener=Opener())
+        result = w.check_services(self.config, observe)
+        self.assertEqual(seen, [(self.config[w.RELAY_URL], "Bearer " + "r" * 43)])
+        self.assertFalse(result["healthy"])
+        self.assertEqual(result["hookrelay"]["reason"], "hookrelay-self-excluded")
+        self.assertNotIn("untrusted", json.dumps(result))
+        self.assertNotIn("r" * 43, json.dumps(result))
+
+    def test_one_combined_heartbeat_and_no_duplicate_when_retry_succeeds(self):
+        waiting = w.evaluate_hookrelay(relay_payload(pending=1), NOW)
+        self.sample(waiting)
+        for _ in range(3):
+            self.sample()
+        self.assertEqual([m[:2] for m in self.mail], [("monitor", "HEARTBEAT")])
+        message = self.mail[0][3]
+        self.assertIn("Endpoint Monitor and Hookrelay healthy", str(message["Subject"]))
+        for part in message.iter_parts():
+            self.assertIn("Sweep completed", part.get_content())
+            self.assertIn("Configured targets", part.get_content())
+        self.assertEqual(w.read_diagnostics(self.directory, self.now)["hookrelay"]["daily"][0]["healthy"], 4)
+
+    def test_immediate_escalation_and_stable_recovery_survive_reloads(self):
+        excluded = w.evaluate_hookrelay(relay_payload(selfExcluded=1), NOW)
+        for _ in range(2):
+            self.assertEqual(self.sample(excluded)[1], 1)
+        for _ in range(5):
+            self.sample(w.evaluate_hookrelay(relay_payload(recoveries=1), NOW))
+        self.assertEqual([m[:2] for m in self.mail], [("hookrelay", "PROBLEM")])
+        self.sample(w.evaluate_hookrelay(relay_payload(recoveries=1), NOW))
+        self.assertEqual([m[:2] for m in self.mail], [("hookrelay", "PROBLEM"), ("hookrelay", "RECOVERY")])
+        self.assertIn("Hookrelay recovered", str(self.mail[-1][3]["Subject"]))
+        for part in self.mail[-1][3].iter_parts():
+            self.assertIn("only alert route", part.get_content())
+        report = w.read_diagnostics(self.directory, self.now)
+        self.assertIsNone(report["incident"])
+        self.assertEqual(len(report["hookrelay"]["incidents"]), 1)
+        self.assertEqual(report["hookrelay"]["incidents"][0]["newRecoveries"], 1)
+        self.assertIsNone(report["hookrelay"]["incident"])
+
+    def test_short_recovery_summary_uses_a_persistent_cursor_and_retries_one_message(self):
+        def relay(n):
+            return w.evaluate_hookrelay(relay_payload(self.now, recoveries=n), self.now)
+        def reject(settings, event):
+            self.capture(settings, event)
+            raise OSError("private-gmail-response")
+        self.sample(relay(8))
+        self.assertFalse(self.mail)
+        self.sample(BAD)
+        self.sample(relay(9), notify=reject)
+        self.sample(relay(10))
+        self.sample(relay(10))
+        self.assertEqual([m[1] for m in self.mail], ["SUMMARY", "SUMMARY", "HEARTBEAT"])
+        self.assertEqual(self.mail[0][2], self.mail[1][2])
+        self.assertIn("Recoveries without confirmed alerts: 2", self.mail[1][3].get_body("plain").get_content())
+        self.assertNotIn("private-gmail-response", self.stream.getvalue())
+        self.assertEqual(w.load_state(self.directory / w.RELAY_STATE)["recoveryCursor"], 10)
+
+    def test_heartbeat_retry_uses_both_fresh_samples_and_same_message_id(self):
+        def reject(settings, event):
+            self.capture(settings, event)
+            raise OSError("transient failure")
+        self.sample()
+        self.sample(notify=reject)
+        self.sample()
+        self.assertEqual(self.mail[0][2], self.mail[1][2])
+        plain = self.mail[1][3].get_body("plain").get_content()
+        self.assertIn("Endpoint Monitor\nObserved", plain)
+        self.assertIn("Run scheduled: " + w.mail_time(NOW + 60), plain)
+        self.assertIn("Sweep scheduled: " + w.mail_time(NOW + 60), plain)
+
+    def test_unaccepted_heartbeat_never_masks_an_outage(self):
+        def fail(settings, event):
+            self.capture(settings, event)
+            raise OSError()
+        self.sample()
+        self.sample(notify=fail)
+        self.sample(BAD)
+        self.sample(BAD)
+        self.assertEqual([m[:2] for m in self.mail], [("monitor", "HEARTBEAT"), ("hookrelay", "PROBLEM")])
+        self.assertIsNone(w.load_state(self.directory / "state.json")["pending"])
+
+    def test_pending_summary_is_folded_into_a_new_incident(self):
+        self.sample()
+        def unavailable(settings, event):
+            raise OSError("submission unavailable")
+        self.sample(w.evaluate_hookrelay(relay_payload(recoveries=2), NOW), notify=unavailable)
+        self.sample(w.evaluate_hookrelay(relay_payload(recoveries=2, permanent=1), NOW))
+        self.assertEqual([m[:2] for m in self.mail], [("hookrelay", "PROBLEM")])
+        message = self.mail[0][3].get_body("plain").get_content()
+        self.assertIn("Recoveries without confirmed alerts: 2", message)
+        self.assertIn("rejected the request", message)
+
+    def test_paired_incidents_and_pending_mail_are_independent(self):
+        def fail_one(settings, event):
+            self.capture(settings, event)
+            for filename in ("state.json", w.RELAY_STATE):
+                self.assertIsNotNone(w.load_state(self.directory / filename)["pending"])
+            if settings["service"] == "hookrelay":
+                raise w.ServiceDeadline("service-timeout")
+        self.sample(BAD, BAD)
+        self.assertFalse(self.mail)
+        result, code = self.sample(BAD, BAD, notify=fail_one)
+        self.assertEqual(code, 1)
+        self.assertFalse(result["monitor"]["notificationPending"])
+        self.assertTrue(result["hookrelay"]["notificationPending"])
+        self.assertNotEqual(result["monitor"]["incidentId"], result["hookrelay"]["incidentId"])
+        self.sample(BAD, BAD)
+        self.assertEqual([m[0] for m in self.mail], ["hookrelay", "monitor", "hookrelay"])
+        self.assertEqual(self.mail[0][2], self.mail[2][2])
+        self.now += w.REMINDER_SECONDS
+        self.sample(BAD, BAD)
+        self.assertEqual([m[1] for m in self.mail[-2:]], ["REMINDER", "REMINDER"])
+
+    def test_probe_budget_and_broken_state_do_not_block_other_service(self):
+        def observe(settings):
+            if settings["service"] == "hookrelay":
+                os.kill(os.getpid(), w.signal.SIGALRM)
+            return BAD
+        original = w.signal.getsignal(w.signal.SIGALRM)
+        result = w.check_services(self.config, observe)
+        self.assertEqual(result["hookrelay"]["reason"], "paired-probe-timeout")
+        self.assertEqual(result["monitor"]["reason"], BAD["reason"])
+        self.assertEqual(w.signal.getsignal(w.signal.SIGALRM), original)
+        w.atomic_save(self.directory / w.RELAY_STATE, {"version": "private-content"})
+        self.sample(monitor=BAD)
+        result, _ = self.sample(monitor=BAD)
+        self.assertEqual(result["hookrelay"]["event"], "state-failed")
+        self.assertEqual([m[:2] for m in self.mail], [("monitor", "PROBLEM")])
+        self.assertNotIn("private-content", self.stream.getvalue())
 
 
 if __name__ == "__main__":
