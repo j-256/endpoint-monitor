@@ -6,6 +6,7 @@ All notable changes to Endpoint Monitor are documented here. The project follows
 
 ### Changed
 
+- `npm run deploy:dry-run` previews the operator configuration used by `npm run deploy`. Use `npm run check:example` to validate the example configuration.
 - Endpoint Monitor is now licensed under the [MIT License](LICENSE)
 
 ## [0.3.0] - 2026-10-23

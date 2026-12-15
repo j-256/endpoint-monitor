@@ -113,6 +113,24 @@ function contentIssues(filename, content) {
   return issues
 }
 
+export function deploymentScriptIssues(scripts) {
+  const issues = []
+  const deploy = "node src/cli.mjs deploy"
+  if (scripts?.deploy !== deploy || scripts["deploy:dry-run"] !== `${deploy} --dry-run`) {
+    issues.push("package.json: deploy and deploy:dry-run must use the operator CLI")
+  }
+  const example = "echo Example dry run using wrangler.example.jsonc with placeholder bindings >&2"
+    + " && wrangler deploy --dry-run --config wrangler.example.jsonc"
+  if (scripts?.["check:example"] !== example) {
+    issues.push("package.json: check:example must announce and validate wrangler.example.jsonc")
+  }
+  const checks = typeof scripts?.check === "string" ? scripts.check.split(/\s*&&\s*/) : []
+  if (!checks.includes("npm run check:example") || checks.some((step) => /\bdeploy\b/.test(step))) {
+    issues.push("package.json: check must use check:example and exclude deployment commands")
+  }
+  return issues
+}
+
 async function structuredIssues(files) {
   const issues = []
   const example = JSON.parse(
@@ -160,10 +178,9 @@ async function structuredIssues(files) {
     || packageJson.devDependencies?.wrangler) {
     issues.push("package.json: Wrangler must be an exact production dependency")
   }
+  issues.push(...deploymentScriptIssues(packageJson.scripts))
   for (const required of [
     "capture:cover",
-    "check",
-    "deploy:dry-run",
     "release:build",
     "release:check",
   ]) {

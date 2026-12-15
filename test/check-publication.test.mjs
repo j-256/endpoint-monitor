@@ -1,11 +1,29 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import test from "node:test"
 
 import {
   contentIssues,
+  deploymentScriptIssues,
   isPrivateArtifact,
   usage,
 } from "../scripts/check-publication.mjs"
+
+test("publication keeps operator deployment and example validation separate", () => {
+  const { scripts } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url)))
+  assert.deepEqual(deploymentScriptIssues(scripts), [])
+  for (const changes of [
+    { deploy: scripts["deploy:dry-run"] },
+    { "deploy:dry-run": scripts["check:example"] },
+    { "check:example": scripts["deploy:dry-run"] },
+    { "check:example": "wrangler deploy --dry-run --config wrangler.example.jsonc" },
+    { check: "npm run deploy:dry-run" },
+    { check: "npm run check:example && npm run deploy:dry-run" },
+    { check: "npm test" },
+  ]) {
+    assert.ok(deploymentScriptIssues({ ...scripts, ...changes }).length > 0)
+  }
+})
 
 test("publication checker documents its interface", () => {
   assert.match(usage(), /private deployment artifacts/)

@@ -339,7 +339,10 @@ test("deploy dry run bundles the package-resolved Worker without Cloudflare acce
   const calls = []
   const deps = fixture({
     hasWrangler: true,
-    runWranglerImpl: async (argv, options) => calls.push({ argv, options }),
+    runWranglerImpl: async (argv, options) => {
+      assert.ok(deps.stderr.read().includes(`Operator dry run using ${WRANGLER_PATH}`))
+      calls.push({ argv, options })
+    },
   })
   assert.equal(await runDeploy([
     "--profile",
@@ -351,6 +354,22 @@ test("deploy dry run bundles the package-resolved Worker without Cloudflare acce
     options: { cwd: "/operator" },
   }])
   assert.match(deps.stdout.read(), /Deployment dry run passed/)
+})
+
+test("a missing operator profile stops deployment before Wrangler can run", async () => {
+  for (const args of [[], ["--dry-run"]]) {
+    const calls = []
+    const deps = fixture({
+      lstatImpl: async () => {
+        throw Object.assign(new Error("missing"), { code: "ENOENT" })
+      },
+      runWranglerImpl: async (argv) => calls.push(argv),
+    })
+    assert.equal(await runDeploy(["--profile", PROFILE_PATH, ...args], deps), 2)
+    assert.ok(deps.stderr.read().includes(`Operator profile not found: ${PROFILE_PATH}`))
+    assert.match(deps.stderr.read(), /--profile/)
+    assert.deepEqual(calls, [])
+  }
 })
 
 test("live deploy initializes absent configuration, publishes, and verifies public health", async (context) => {

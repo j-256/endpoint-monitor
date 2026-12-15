@@ -5,6 +5,7 @@ import { portableConfiguration } from "./config.mjs"
 import { sha256Hex } from "./crypto.mjs"
 
 const DEFAULT_PROFILE_PATH = path.resolve(".endpoint-monitor.local.json")
+const PROFILE_LABEL = "Operator profile"
 const DATABASE_ID_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const SERVICE_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 const EXIT = Object.freeze({ USAGE: 2 })
@@ -38,7 +39,12 @@ async function readJson(filename, label, overrides, privateFile) {
       }
     }
     source = await resolved.readFileImpl(filename, "utf8")
-  } catch {
+  } catch (error) {
+    if (error?.code === "ENOENT" && label === PROFILE_LABEL) {
+      throw new OperatorError(
+        `Operator profile not found: ${filename}. Run from the operator project or pass --profile <path>.`,
+      )
+    }
     throw new OperatorError(privateFile
       ? `${label} must be a mode-0600 regular file: ${filename}`
       : `Cannot read ${label.toLowerCase()}: ${filename}`)
@@ -68,7 +74,7 @@ function validateProfile(value) {
 export async function loadOperatorProfile(profilePath, overrides = {}) {
   return validateProfile(await readJson(
     profilePath,
-    "Operator profile",
+    PROFILE_LABEL,
     overrides,
     true,
   ))

@@ -246,7 +246,8 @@ Deploy the Worker and migrations bundled with this package version. A live run a
 
 Options:
   -p, --profile <path>  Operator profile (default: .endpoint-monitor.local.json)
-  -n, --dry-run         Bundle and validate without provider or durable writes
+  -n, --dry-run         Show the operator's Wrangler path and validate the bundle
+                        without provider or durable writes
   -h, --help            Show this help
 
 Environment required for a live deployment:
@@ -746,6 +747,7 @@ export async function runDeploy(argv, overrides = {}) {
     const workerName = monitorWorkerName(wrangler)
     const cwd = path.dirname(profile.wranglerPath)
     if (options.dryRun) {
+      writeLine(dependencies.stderr, `Operator dry run using ${profile.wranglerPath}`)
       await runWrangler([
         "deploy",
         "--dry-run",

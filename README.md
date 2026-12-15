@@ -151,6 +151,21 @@ npm exec -- endpoint-monitor deploy --dry-run
 npm exec -- endpoint-monitor deploy
 ```
 
+### Updating an existing deployment from a source checkout
+
+Run these commands in the checkout that holds your operator profile. The preview prints the Wrangler configuration path before bundling. Check the path and bindings before running the live command.
+
+```sh
+npm run deploy:dry-run
+npm run deploy
+```
+
+Both commands use `.endpoint-monitor.local.json` by default. To select another profile, append `-- --profile <path>` to each command. A missing profile stops deployment and preview without falling back to the example.
+
+`npm run check:example` validates `wrangler.example.jsonc` with placeholder identifiers and disabled features. It runs as part of `npm run check` and requires no operator profile or Cloudflare credentials.
+
+### Updating targets
+
 Routine target changes do not require remembering the D1 identifier or deployment flags:
 
 ```sh
@@ -166,6 +181,8 @@ npm exec -- endpoint-monitor config sync --expect-revision <reviewed-revision> -
 
 `config remote` exports private target URLs and expectations to stdout without touching the local candidate. If preserving the export, use a new file with `umask 077` and inspect it before deliberately replacing a local candidate. Do not paste its contents into shared logs. Apply packaged migrations before configuration review or import; older unconditional writers fail closed after the revision-authority migration.
 
+### Incident triage
+
 Apply every packaged migration before using incident triage commands. The CLI reads the D1 binding from the same operator profile and authenticates directly to Cloudflare with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`:
 
 ```sh
@@ -177,6 +194,8 @@ npm exec -- endpoint-monitor incidents dismiss <incident-id> -n "False positive"
 ```
 
 `incidents list` shows open incidents by default; add `-a, --all` for resolved history and `-l, --limit` to bound the result. Acknowledgement records review without changing health or delivery. Snooze delays an undelivered problem transition until its future RFC 3339 deadline but does not stop probes or retract an event already sent. Dismissal records an audited `operator-dismissed` resolution, clears exceptional state, and emits a resolved transition only when a corresponding problem transition exists. If the target is still failing, it can reopen after its configured threshold; remove or correct the target instead when the monitoring contract itself is obsolete. Operator notes are stored in D1, so keep credentials and private response content out of them.
+
+### Optional features
 
 Install only the secrets required by selected features through concealed Wrangler input:
 
