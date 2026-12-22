@@ -48,6 +48,11 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(result.get("runId"), "12345678-1234-4234-8234-123456789abc")
         self.assertEqual(result.get("configurationRevision"), 1)
 
+    def test_worker_payload_cannot_supply_observer_timings(self):
+        data = payload()
+        data["execution"]["lastRun"].update(timeoutPhase="dns", firstTimeoutMilliseconds=250, tcpMilliseconds=11)
+        self.assertEqual(w.evaluate(data, NOW), w.evaluate(payload(), NOW))
+
     def test_target_failures_do_not_mean_scheduler_failure(self):
         self.assertTrue(w.evaluate(payload(), NOW)["healthy"])
 
@@ -476,6 +481,23 @@ class RuntimeTests(unittest.TestCase):
                 raise socket.timeout()
         self.assertEqual(w.probe(self.config, opener=TimeoutOpener())["reason"], "http-timeout")
 
+    def test_deadline_preserves_partial_body_evidence_without_secrets(self):
+        with patch("urllib.request.build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.status = 200
+            response.headers = email.message.Message()
+            response.headers["Content-Type"] = "application/json"
+            response.headers["CF-Ray"] = "0123456789abcdef-ABC"
+            response.read.side_effect = w.ServiceDeadline("secret-value")
+            result = w.probe(self.config)
+        self.assertEqual(result["reason"], "paired-probe-timeout")
+        self.assertEqual(result["timeoutPhase"], "body")
+        self.assertEqual(result["cfRay"], "0123456789abcdef-ABC")
+        self.assertEqual(result["httpStatus"], 200)
+        for field in ("responseHeadersMilliseconds", "bodyReadMilliseconds", "httpElapsedMilliseconds"):
+            self.assertGreaterEqual(result[field], 0)
+        self.assertNotIn("secret-value", json.dumps(result))
+
     def test_network_failure_categories_never_retain_exception_text(self):
         class Opener:
             def __init__(self, error):
@@ -848,6 +870,73 @@ class HookrelayTests(unittest.TestCase):
         self.now += w.REMINDER_SECONDS
         self.sample(BAD, BAD)
         self.assertEqual([m[1] for m in self.mail[-2:]], ["REMINDER", "REMINDER"])
+
+    def test_relay_deadline_and_peer_failure_are_distinct(self):
+        for _ in range(2):
+            self.sample(relay=w.observation(False, "paired-probe-timeout"), monitor=BAD)
+        message = self.mail[0][3]
+        self.assertIn("Hookrelay status timed out", str(message["Subject"]))
+        for part in message.iter_parts():
+            body = part.get_content()
+            self.assertIn("could not verify Hookrelay within 9 seconds", body)
+            self.assertIn("Endpoint Monitor at notification time", body)
+            self.assertIn("Check failed (http-network-error)", body)
+            self.assertNotIn("Timeout during", body)
+
+    def test_timeout_retry_is_bounded_and_counts_as_one_sample(self):
+        calls = []
+        def observe(settings):
+            calls.append((settings["service"], w.signal.getitimer(w.signal.ITIMER_REAL)[0]))
+            if len(calls) == 1:
+                os.kill(os.getpid(), w.signal.SIGALRM)
+            return GOOD if settings["service"] == "hookrelay" else BAD
+        result = w.check_services(self.config, observe)
+        self.assertEqual([service for service, _ in calls], ["hookrelay", "hookrelay", "monitor"])
+        self.assertTrue(0 < calls[0][1] <= w.PAIRED_FIRST_ATTEMPT_SECONDS)
+        self.assertTrue(0 < calls[1][1] <= w.PAIRED_HTTP_SECONDS)
+        self.assertTrue(result["hookrelay"]["healthy"])
+        self.assertIn("firstTimeoutMilliseconds", result["hookrelay"])
+        self.assertEqual(result["monitor"], BAD)
+
+    def test_timeout_alert_identifies_service_peer_and_failed_phase_through_recovery(self):
+        self.sample()
+        timeout = w.observation(False, "paired-probe-timeout", httpElapsedMilliseconds=5000,
+                                timeoutPhase="headers", dnsMilliseconds=15, tlsMilliseconds=72)
+        def observe(settings):
+            if settings["service"] == "hookrelay":
+                return w.evaluate_hookrelay(relay_payload(self.now), self.now)
+            return timeout
+        for _ in range(2):
+            w.run_once(self.config, self.directory, self.log, clock=lambda: self.now, observe=observe, notify=self.capture)
+            self.now += 60
+        self.assertEqual([m[1] for m in self.mail], ["PROBLEM"])
+        problem = self.mail[0][3]
+        self.assertIn("Endpoint Monitor status timed out", str(problem["Subject"]))
+        for _ in range(6):
+            self.sample()
+        self.assertEqual(self.mail[-1][1], "RECOVERY")
+        for message in (problem, self.mail[-1][3]):
+            for part in message.iter_parts():
+                body = part.get_content()
+                for detail in ("Last healthy", "Latest failure", "First attempt", "response headers",
+                               "5 seconds", "15 ms", "72 ms", "Hookrelay", "hookrelay-fresh"):
+                    self.assertIn(detail, body)
+                self.assertNotIn("Hookrelay or Endpoint Monitor", body)
+                self.assertNotIn("example.com", body)
+        self.assertNotIn("timeoutPhase", w.safe_observation(dict(timeout, timeoutPhase="arbitrary-secret")))
+
+    def test_timeouts_do_not_retry_after_budget_or_swallow_process_deadline(self):
+        with patch.object(w.time, "monotonic", side_effect=lambda: self.now):
+            def slow(settings):
+                self.now += w.PAIRED_HTTP_SECONDS
+                raise w.ServiceDeadline("service-timeout")
+            result = w.check_services(self.config, slow)
+            self.assertEqual(self.now, NOW + 2 * w.PAIRED_HTTP_SECONDS)
+            self.assertNotIn("firstTimeoutMilliseconds", result["monitor"])
+        def expired(settings):
+            raise w.ProcessDeadline("process-deadline")
+        with self.assertRaises(w.ProcessDeadline):
+            w.check_services(self.config, expired)
 
     def test_probe_budget_and_broken_state_do_not_block_other_service(self):
         def observe(settings):

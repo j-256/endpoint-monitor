@@ -6,6 +6,7 @@ All notable changes to Endpoint Monitor are documented here. The project follows
 
 ### Changed
 
+- The paired watchdog retries a timed-out status check within its existing deadline. Alert emails identify the affected service and show request timings, incident history, and the other service's status.
 - `npm run deploy:dry-run` previews the operator configuration used by `npm run deploy`. Use `npm run check:example` to validate the example configuration.
 - Endpoint Monitor is now licensed under the [MIT License](LICENSE)
 
