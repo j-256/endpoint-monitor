@@ -54,8 +54,12 @@ CLOCK_SKEW_SECONDS = 30
 HTTP_TIMEOUT_SECONDS = 10
 SMTP_TIMEOUT_SECONDS = 15
 PROCESS_TIMEOUT_SECONDS = 45
-# Two bounded HTTP calls and two SMTP attempts leave time to persist both outcomes
+# Two bounded HTTP checks and two SMTP attempts leave time to persist both outcomes
 PAIRED_HTTP_SECONDS = 9
+PAIRED_FIRST_ATTEMPT_SECONDS = 4
+TIMEOUT_REASONS = frozenset(("http-timeout", "paired-probe-timeout"))
+TIMEOUT_PHASES = {"dns": "DNS lookup", "tcp": "TCP connection", "tls": "TLS handshake",
+                  "headers": "request and response headers", "body": "response body", "validation": "status validation"}
 PAIRED_SMTP_SECONDS = 11
 MAX_RESPONSE_BYTES = 512 * 1024
 MAX_PRIVATE_BYTES = 64 * 1024
@@ -72,7 +76,7 @@ HEARTBEAT_SECONDS = 86400
 UTC = datetime.timezone.utc
 OBSERVATION_NUMBERS = RELAY_COUNTS + ("unreportedRecoveries", "newRecoveries", "ageSeconds", "schedulerDelayMilliseconds", "durationMilliseconds", "configurationRevision",
                        "phaseErrors", "deliveriesFailed", "targetCount", "failedProbes", "httpStatus",
-                       "httpElapsedMilliseconds", "dnsMilliseconds", "tcpMilliseconds", "tlsMilliseconds",
+                       "httpElapsedMilliseconds", "firstTimeoutMilliseconds", "dnsMilliseconds", "tcpMilliseconds", "tlsMilliseconds",
                        "responseHeadersMilliseconds", "bodyReadMilliseconds")
 OBSERVATION_TIMES = ("scheduledAt", "startedAt", "completedAt", "freshUntil")
 EVIDENCE_KEYS = frozenset(("lastHealthy", "firstFailure", "worstFailure", "latestFailure", "latestObservation", "recovery"))
@@ -90,7 +94,6 @@ RELAY_DESCRIPTIONS = {
     "hookrelay-intake-paused": "Hookrelay cannot accept events. Check the recovery key in the protected health dashboard.",
     "hookrelay-alerts-disabled": "Hookrelay cannot read an enabled operational alert configuration. Check the operations destinations.",
     "hookrelay-sweep-unobserved": "Hookrelay has no completed maintenance sweep on record.",
-    "paired-probe-timeout": "The Hookrelay or Endpoint Monitor request exceeded the paired watchdog budget of {probe_limit}.",
     "hookrelay-sweep-stale": "The last completed Hookrelay sweep was scheduled at least {sweep_limit} ago. Check scheduled execution.",
     "hookrelay-self-excluded": "The failing destination is the only alert route. Hookrelay skipped sending the alert to itself.",
     "hookrelay-rejected": "The alert destination rejected the request. Check the destination and its credentials.",
@@ -100,6 +103,8 @@ RELAY_DESCRIPTIONS = {
 }
 REASON_DESCRIPTIONS = {
     **RELAY_DESCRIPTIONS,
+    "paired-probe-timeout": "The watchdog could not verify {service} within {probe_limit}. "
+                            "Check the status endpoint from the observer host and compare with scheduled execution logs.",
     "fresh": "The watchdog is running and the monitor has fresh completed-run evidence.",
     "monitor-disabled": "Monitoring is disabled in the status endpoint's active configuration.",
     "delivery-disabled": "Alert delivery is disabled in the status endpoint's active configuration.",
@@ -137,6 +142,9 @@ def safe_observation(value):
     result = {"healthy": value.get("healthy") is True, "reason": reason}
     for key in OBSERVATION_NUMBERS:
         if finite_number(value.get(key)):
+            result[key] = value[key]
+    for key in ("timeoutPhase", "firstTimeoutPhase"):
+        if isinstance(value.get(key), str) and value[key] in TIMEOUT_PHASES:
             result[key] = value[key]
     for key in OBSERVATION_TIMES:
         try:
@@ -267,7 +275,10 @@ def evaluate(payload, now):
             return observation(False, "response-clock-invalid")
         if type(execution["expectedIntervalSeconds"]) is not int or execution["expectedIntervalSeconds"] != 60 or deadline != scheduled + MAX_AGE_SECONDS:
             return observation(False, "run-cadence-invalid")
-        details = safe_observation(dict(run, healthy=True, reason="fresh", freshUntil=execution["freshUntil"],
+        run_fields = ("scheduledAt", "startedAt", "completedAt", "runId", "configurationRevision",
+                      "configFingerprint", "targetCount", "phaseErrors", "deliveriesFailed", "failedProbes")
+        details = safe_observation(dict({key: run[key] for key in run_fields if key in run},
+                                        healthy=True, reason="fresh", freshUntil=execution["freshUntil"],
                                         ageSeconds=round(max(0, now - scheduled), 3),
                                         schedulerDelayMilliseconds=round((started - scheduled) * 1000, 3),
                                         durationMilliseconds=round((completed - started) * 1000, 3)))
@@ -349,12 +360,14 @@ class TimedHTTPSConnection(http.client.HTTPSConnection):
     def connect_socket(self, address, timeout=HTTP_TIMEOUT_SECONDS, source_address=None):
         started = time.monotonic()
         try:
+            self.diagnostics["phase"] = "dns"
             addresses = socket.getaddrinfo(address[0], address[1], 0, socket.SOCK_STREAM)
         finally:
             self.diagnostics["dnsMilliseconds"] = round((time.monotonic() - started) * 1000, 3)
         connecting = time.monotonic()
         last_error = None
         try:
+            self.diagnostics["phase"] = "tcp"
             for family, kind, protocol, _, destination in addresses:
                 remaining = timeout - (time.monotonic() - started)
                 if remaining <= 0:
@@ -369,6 +382,9 @@ class TimedHTTPSConnection(http.client.HTTPSConnection):
                 except OSError as error:
                     last_error = error
                     sock.close()
+                except BaseException:
+                    sock.close()
+                    raise
             if last_error:
                 raise last_error
             raise OSError("no-addresses")
@@ -379,7 +395,9 @@ class TimedHTTPSConnection(http.client.HTTPSConnection):
         http.client.HTTPConnection.connect(self)
         started = time.monotonic()
         try:
+            self.diagnostics["phase"] = "tls"
             self.sock = self._context.wrap_socket(self.sock, server_hostname=self._tunnel_host or self.host)
+            self.diagnostics["phase"] = "headers"
         except BaseException:
             self.sock.close()
             raise
@@ -414,6 +432,8 @@ def probe(config, clock=time.time, opener=None):
     diagnostics = {}
 
     def result(healthy, reason, **details):
+        if reason in TIMEOUT_REASONS:
+            details["timeoutPhase"] = diagnostics.get("phase")
         return safe_observation(dict(details, healthy=healthy, reason=reason, **diagnostics,
                                      httpElapsedMilliseconds=round((time.monotonic() - started) * 1000, 3)))
 
@@ -422,6 +442,8 @@ def probe(config, clock=time.time, opener=None):
         pattern = r"[A-Za-z0-9_-]{32,128}" if config.get("service") == "hookrelay" else r"[A-Za-z0-9_-]{32,4096}"
         if not re.fullmatch(pattern, token):
             raise WatchdogError("credential-format")
+    except (ServiceDeadline, ProcessDeadline):
+        raise
     except (OSError, UnicodeError, WatchdogError):
         return result(False, "status-credential-invalid")
     request = urllib.request.Request(config["status_url"], headers={
@@ -432,6 +454,7 @@ def probe(config, clock=time.time, opener=None):
     })
     opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(), TimedHTTPSHandler(diagnostics))
     try:
+        diagnostics["phase"] = "headers"
         with opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             diagnostics["responseHeadersMilliseconds"] = round((time.monotonic() - started) * 1000, 3)
             diagnostics["httpStatus"] = response.status
@@ -443,13 +466,19 @@ def probe(config, clock=time.time, opener=None):
             if response.headers.get_content_type() != "application/json":
                 return result(False, "status-media-type-invalid")
             body_started = time.monotonic()
-            body = response.read(MAX_RESPONSE_BYTES + 1)
-            diagnostics["bodyReadMilliseconds"] = round((time.monotonic() - body_started) * 1000, 3)
+            diagnostics["phase"] = "body"
+            try:
+                body = response.read(MAX_RESPONSE_BYTES + 1)
+            finally:
+                diagnostics["bodyReadMilliseconds"] = round((time.monotonic() - body_started) * 1000, 3)
+            diagnostics["phase"] = "validation"
         if len(body) > MAX_RESPONSE_BYTES:
             return result(False, "status-response-too-large")
         evaluate_status = evaluate_hookrelay if config.get("service") == "hookrelay" else evaluate
         evaluated = evaluate_status(json.loads(body.decode("utf-8")), clock())
         return result(**evaluated)
+    except ServiceDeadline:
+        return result(False, "paired-probe-timeout")
     except urllib.error.HTTPError as error:
         try:
             diagnostics["httpStatus"] = error.code
@@ -644,7 +673,7 @@ def record_sample(state, result, now, gap):
 def failure_weight(result):
     if not isinstance(result, dict):
         return 0, 0
-    return result.get("ageSeconds", 0), result.get("httpElapsedMilliseconds", 0)
+    return result.get("ageSeconds", 0), result.get("httpElapsedMilliseconds", 0) + result.get("firstTimeoutMilliseconds", 0)
 
 
 def update_evidence(incident, result, now):
@@ -832,7 +861,7 @@ def mail_time(value):
     return datetime.datetime.fromtimestamp(value, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def mail_reason(result):
+def mail_reason(result, service="Endpoint Monitor"):
     reason = safe_observation(result)["reason"]
     if reason.startswith("http-") and reason[5:].isdigit():
         try:
@@ -847,7 +876,7 @@ def mail_reason(result):
         elif reason.startswith("http-3"):
             explanation += " Redirects are not followed."
         return explanation
-    description = REASON_DESCRIPTIONS[reason].format(freshness=mail_duration(MAX_AGE_SECONDS),
+    description = REASON_DESCRIPTIONS[reason].format(service=service, freshness=mail_duration(MAX_AGE_SECONDS),
                                                     sweep_limit=mail_duration(SWEEP_MAX_AGE_SECONDS),
                                                     probe_limit=mail_duration(PAIRED_HTTP_SECONDS),
                                                     clock_skew=mail_duration(CLOCK_SKEW_SECONDS),
@@ -857,6 +886,35 @@ def mail_reason(result):
     if reason == "run-stale" and "ageSeconds" in result:
         description += " At the failing observation, the latest recorded run was scheduled " + mail_duration(result["ageSeconds"]) + " earlier."
     return description
+
+
+def evidence_time(sample):
+    value = sample["at"]
+    pattern = "%Y-%m-%dT%H:%M:%S.%fZ" if "." in value else "%Y-%m-%dT%H:%M:%SZ"
+    return datetime.datetime.strptime(value, pattern).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def request_rows(result):
+    rows = []
+    if "firstTimeoutMilliseconds" in result:
+        phase = TIMEOUT_PHASES.get(result.get("firstTimeoutPhase"))
+        detail = "Timed out after " + mail_duration(result["firstTimeoutMilliseconds"] / 1000)
+        rows.append(("First attempt", detail + (" during " + phase if phase else "")))
+    if "timeoutPhase" in result:
+        rows.append(("Timeout during", TIMEOUT_PHASES[result["timeoutPhase"]]))
+    if "httpElapsedMilliseconds" in result:
+        label = "Retry duration" if "firstTimeoutMilliseconds" in result else "Status request duration"
+        rows.append((label, mail_duration(result["httpElapsedMilliseconds"] / 1000)))
+    for key, label in (("dnsMilliseconds", "DNS lookup"), ("tcpMilliseconds", "TCP connection"),
+                       ("tlsMilliseconds", "TLS handshake"), ("responseHeadersMilliseconds", "Time to headers (total)"),
+                       ("bodyReadMilliseconds", "Response body")):
+        if key in result:
+            rows.append((label, "{:g} ms".format(result[key])))
+    if "httpStatus" in result:
+        rows.append(("HTTP status", str(result["httpStatus"])))
+    if "cfRay" in result:
+        rows.append(("Cloudflare request ID", result["cfRay"]))
+    return rows
 
 
 def mail_message(config, event):
@@ -872,7 +930,7 @@ def mail_message(config, event):
         title = title.replace("Monitor", "Hookrelay")
     elif paired:
         title = "Endpoint Monitor and Hookrelay healthy"
-    message["Subject"] = "[" + config["label"] + "] " + event["kind"] + ": " + title
+    service = "Hookrelay" if relay else "Endpoint Monitor"
     incident = event["incident"]
     result = safe_observation(event["observation"])
     reason = result
@@ -885,7 +943,10 @@ def mail_message(config, event):
             reason = result
     if event["kind"] == "SUMMARY":
         reason = observation(True, "hookrelay-recovered-unreported")
-    summary = mail_reason(reason)
+    if reason["reason"] in TIMEOUT_REASONS and event["kind"] in ("PROBLEM", "REMINDER"):
+        title = service + " status timed out"
+    message["Subject"] = "[" + config["label"] + "] " + event["kind"] + ": " + title
+    summary = mail_reason(reason, service)
     if event["kind"] == "RECOVERY":
         subject = "Hookrelay" if relay else "The monitor"
         summary = subject + " has remained healthy for at least " + mail_duration(RECOVERY_STABLE_SECONDS) + ". Recovery is confirmed."
@@ -899,34 +960,46 @@ def mail_message(config, event):
         paragraphs.append(mail_reason(paired))
         sections.append(("Hookrelay", [("Sweep scheduled", mail_time(timestamp(paired["scheduledAt"]))),
                                       ("Sweep completed", mail_time(timestamp(paired["completedAt"]))),
-                                      ("Pending alerts", str(paired["pending"]))]))
+                                      ("Pending alerts", str(paired["pending"]))] + request_rows(safe_observation(paired))))
     if incident:
         if event["kind"] == "RECOVERY":
-            sections.append(("Previous problem", [("Explanation", mail_reason(reason))]))
-        rows = [("First failure", mail_time(incident["openedAt"]))]
+            sections.append(("Previous problem", [("Explanation", mail_reason(reason, service))] + request_rows(reason)))
+        evidence = incident.get("evidence", {})
+        rows = []
+        if evidence.get("lastHealthy"):
+            rows.append(("Last healthy before failure", evidence_time(evidence["lastHealthy"])))
+        rows.append(("First failure", mail_time(incident["openedAt"])))
+        if evidence.get("latestFailure"):
+            rows.append(("Latest failure", evidence_time(evidence["latestFailure"])))
         if incident["recoveredAt"] is not None:
             rows.append(("Recovery confirmed", mail_time(incident["recoveredAt"])))
         if "failureSamples" in incident:
             rows.append(("Failing observations", str(incident["failureSamples"])))
         worst = safe_observation(incident.get("evidence", {}).get("worstFailure") or {})
         if "ageSeconds" in worst:
-            rows.append(("Worst recorded run age", mail_duration(worst["ageSeconds"])))
+            rows.append(("Worst recorded sweep age" if relay else "Worst recorded run age", mail_duration(worst["ageSeconds"])))
         if incident.get("newRecoveries"):
             rows.append(("Recoveries without confirmed alerts", str(incident["newRecoveries"])))
         sections.append(("Incident", rows))
+        if "peerObservation" in config:
+            peer = safe_observation(config["peerObservation"])
+            peer_name = "Endpoint Monitor" if relay else "Hookrelay"
+            status = "Healthy" if peer["healthy"] else "Check failed"
+            sections.append((peer_name + " at notification time", [("Observed", mail_time(config["peerAt"])),
+                                                                  ("Status", status + " (" + peer["reason"] + ")")]))
     rows = [("Observed", mail_time(event["createdAt"]))]
-    for key, label in (("scheduledAt", "Run scheduled"), ("startedAt", "Run started"),
-                       ("completedAt", "Run completed"), ("freshUntil", "Freshness deadline")):
+    activity = "Sweep" if relay else "Run"
+    for key, label in (("scheduledAt", activity + " scheduled"), ("startedAt", activity + " started"),
+                       ("completedAt", activity + " completed"), ("freshUntil", "Freshness deadline")):
         if key in result:
             rows.append((label, mail_time(timestamp(result[key]))))
-    for key, label, divisor in (("ageSeconds", "Run age at observation", 1),
+    for key, label, divisor in (("ageSeconds", activity + " age at observation", 1),
                                 ("schedulerDelayMilliseconds", "Scheduler delay", 1000),
-                                ("durationMilliseconds", "Run duration", 1000),
-                                ("httpElapsedMilliseconds", "Status request duration", 1000)):
+                                ("durationMilliseconds", "Run duration", 1000)):
         if key in result:
             rows.append((label, mail_duration(result[key] / divisor)))
     for key, label in (("targetCount", "Configured targets"), ("phaseErrors", "Processing errors"),
-                       ("deliveriesFailed", "Failed alert deliveries"), ("httpStatus", "HTTP status")):
+                       ("deliveriesFailed", "Failed alert deliveries"), ("failedProbes", "Failed target probes")):
         if key in result:
             rows.append((label, str(result[key])))
     for key, label in (("selfExcluded", "Excluded alert routes"), ("permanent", "Rejected alerts"),
@@ -936,11 +1009,11 @@ def mail_message(config, event):
             rows.append((label, str(result[key])))
     if not incident and result.get("newRecoveries"):
         rows.append(("Recoveries without confirmed alerts", str(result["newRecoveries"])))
-    sections.append(("Endpoint Monitor" if paired else "Observation", rows))
+    sections.append((service if paired or incident else "Observation", rows + request_rows(result)))
     rows = [("Reason code", reason["reason"])]
     if result["reason"] != reason["reason"]:
         rows.append(("Observation code", result["reason"]))
-    for key, label in (("runId", "Monitor run ID"), ("configurationRevision", "Configuration revision"), ("cfRay", "Cloudflare request ID")):
+    for key, label in (("runId", "Monitor run ID"), ("configurationRevision", "Configuration revision")):
         if key in result:
             rows.append((label, str(result[key])))
     if incident:
@@ -1059,22 +1132,36 @@ def service_budget(seconds):
             signal.setitimer(signal.ITIMER_REAL, max(0.001, remaining - (time.monotonic() - started)), interval)
 
 
+def paired_attempt(settings, observe, seconds):
+    started = time.monotonic()
+    try:
+        with service_budget(seconds):
+            return safe_observation(observe(settings))
+    except ProcessDeadline:
+        raise
+    except ServiceDeadline:
+        return observation(False, "paired-probe-timeout",
+                           httpElapsedMilliseconds=round((time.monotonic() - started) * 1000, 3))
+    except Exception as error:
+        return observation(False, "unknown-error", errorType=type(error).__name__)
+
+
 def observe_services(config, observe=probe, clock=time.time):
     if RELAY_URL not in config:
         return [("monitor", config, observe(config), clock())]
     relay = dict(config, service="hookrelay", status_url=config[RELAY_URL], status_token_file=config[RELAY_TOKEN])
     observations = []
     for service, settings in (("hookrelay", relay), ("monitor", dict(config, service="monitor"))):
-        try:
-            with service_budget(PAIRED_HTTP_SECONDS):
-                result = observe(settings)
-        except ProcessDeadline:
-            raise
-        except ServiceDeadline:
-            result = observation(False, "paired-probe-timeout")
-        except Exception as error:
-            result = observation(False, "unknown-error", errorType=type(error).__name__)
-        observations.append((service, settings, safe_observation(result), clock()))
+        started = time.monotonic()
+        result = paired_attempt(settings, observe, PAIRED_FIRST_ATTEMPT_SECONDS)
+        elapsed = time.monotonic() - started
+        if result["reason"] in TIMEOUT_REASONS and elapsed < PAIRED_HTTP_SECONDS:
+            first = result
+            result = paired_attempt(settings, observe, PAIRED_HTTP_SECONDS - elapsed)
+            result["firstTimeoutMilliseconds"] = first.get("httpElapsedMilliseconds", round(elapsed * 1000, 3))
+            if "timeoutPhase" in first:
+                result["firstTimeoutPhase"] = first["timeoutPhase"]
+        observations.append((service, settings, result, clock()))
     return observations
 
 
@@ -1128,7 +1215,8 @@ def run_once(config, directory, log, clock=time.time, observe=probe, notify=send
         pending = []
         heartbeat_relay = None
         failed = False
-        for service, settings, result, sampled_at in observe_services(config, observe, clock):
+        observations = observe_services(config, observe, clock)
+        for service, settings, result, sampled_at in observations:
             relay = service == "hookrelay"
             path = os.path.join(directory, RELAY_STATE if relay else "state.json")
             try:
@@ -1148,6 +1236,9 @@ def run_once(config, directory, log, clock=time.time, observe=probe, notify=send
                 if state["pending"]:
                     if allow_heartbeat and paired:
                         settings = dict(settings, heartbeatRelay=heartbeat_relay)
+                    if paired and state["pending"]["incident"]:
+                        peer, peer_at = next((sample, at) for name, _, sample, at in observations if name != service)
+                        settings = dict(settings, peerObservation=peer, peerAt=peer_at)
                     pending.append((service, settings, state, path))
                 failed |= not result["healthy"]
                 summaries[service] = {
