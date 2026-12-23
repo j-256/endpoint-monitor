@@ -117,7 +117,7 @@ Location validation requires explicit 3xx `expectedStatuses`. Body validation re
 
 ## Cloudflare deployment
 
-Online operator applications can use the [protected management API](docs/management.md) for paginated targets, incidents, and action history, plus reviewed configuration edits and triage. It uses dedicated expiring workspace-allowlisted credentials with separate read, configure, and triage capabilities. Its operations share the CLI's configuration authority and triage implementation; no local server is required for management. A read does not trigger probes, and an absent incident is not reported as verified health.
+Online operator applications can use the [protected management API](docs/management.md) for paginated targets, incidents, and action history, plus reviewed configuration edits and triage. Each credential specifies its allowed workspaces, capabilities, and lifetime. Operators can set a deadline or explicitly allow a service credential to remain valid until revoked. The API shares the CLI's configuration authority and triage implementation. Reads never trigger probes. An absent incident alone cannot establish health.
 
 The Cloudflare adapter uses one Cron trigger per minute. A stable hash distributes targets across `probeIntervalMinutes`, with at most 10 probes and five concurrent outbound connections per invocation. Configuration that cannot satisfy that cadence is rejected rather than silently probed less often. The adapter also enforces a 45-external-subrequest budget and uses manual redirects. Review the [Workers limits](https://developers.cloudflare.com/workers/platform/limits/) before deploying on a different plan or after changing these bounds.
 

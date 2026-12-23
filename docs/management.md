@@ -11,9 +11,11 @@ Install `MANAGEMENT_CREDENTIALS` as a Worker secret using a protected stdin or i
 | `id` | Stable credential identity using letters, digits, colon, underscore, dot, or hyphen |
 | `revision` | Positive safe integer, advanced when replacing its authority |
 | `tokenHash` | Lower-case hexadecimal SHA-256 digest of the complete bearer token |
-| `expiresAt` | UTC ISO timestamp including milliseconds |
+| `expiresAt` | Required. Use a UTC ISO timestamp including milliseconds or JSON `null` for access until revoked |
 | `workspaceIds` | Explicit nonempty workspace allowlist |
 | `capabilities` | Nonempty subset of `read`, `configure`, `triage`, and `probe` |
+
+Use a timestamp for time-limited access. Set `"expiresAt": null` only for a service that needs ongoing access. Its token remains usable until you remove or rotate the credential, so grant only the required capabilities and workspaces. Omitting the field or using a string such as `"never"` invalidates the catalog. Review deadlines and receipt retention apply to both lifetimes.
 
 Generate a cryptographically random 32-byte base64url value and prefix it with `epm_`. Store the complete token only in the calling server's secret store, never in browser state, source, screenshots, logs, or command arguments. The provider stores its digest, not the token. Credential IDs and digests must be unique; malformed catalogs fail closed. All operations require `read`, with `configure` or `triage` additionally required for the corresponding plan and application, and `probe` required for a manual diagnostic. Status-endpoint and Cloudflare account tokens do not grant management access.
 
