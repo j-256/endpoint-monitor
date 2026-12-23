@@ -60,6 +60,10 @@ function equalHash(left, right) {
   return difference === 0
 }
 
+function credentialExpired(principal, now) {
+  return principal.expiresAt !== null && !(Date.parse(principal.expiresAt) > now)
+}
+
 export async function authenticateManagement(request, env, now) {
   const token = TOKEN.exec(request.headers.get("authorization") || "")?.[1]
   if (!token) throw new ManagementError("unauthorized", 401, "A management credential is required")
@@ -73,7 +77,7 @@ export async function authenticateManagement(request, env, now) {
       strictObject(credential, ["id", "revision", "tokenHash", "expiresAt", "workspaceIds", "capabilities"])
       managementId(credential.id)
       managementRevision(credential.revision, 1)
-      managementTimestamp(credential.expiresAt)
+      if (credential.expiresAt !== null) managementTimestamp(credential.expiresAt)
       if (typeof credential.tokenHash !== "string" || !/^[a-f0-9]{64}$/.test(credential.tokenHash)
         || !Array.isArray(credential.workspaceIds) || !credential.workspaceIds.length || credential.workspaceIds.length > MANAGEMENT_LIMITS.workspaces
         || !Array.isArray(credential.capabilities) || !credential.capabilities.length
@@ -90,14 +94,14 @@ export async function authenticateManagement(request, env, now) {
   }
   const digest = await sha256Hex(token)
   const principal = credentials.find((credential) => equalHash(credential.tokenHash, digest))
-  if (!principal || Date.parse(principal.expiresAt) <= now) {
+  if (!principal || credentialExpired(principal, now)) {
     throw new ManagementError("unauthorized", 401, "The management credential is invalid or expired")
   }
   return principal
 }
 
 export function authorizeManagement(principal, workspaceId, capability, now) {
-  if (Date.parse(principal.expiresAt) <= now) throw new ManagementError("unauthorized", 401, "The management credential is expired")
+  if (credentialExpired(principal, now)) throw new ManagementError("unauthorized", 401, "The management credential is expired")
   if (!principal.workspaceIds.includes(workspaceId)) throw new ManagementError("not_found", 404, "Workspace not found")
   if (!principal.capabilities.includes("read") || !principal.capabilities.includes(capability)) {
     throw new ManagementError("forbidden", 403, "The management credential does not permit this operation")

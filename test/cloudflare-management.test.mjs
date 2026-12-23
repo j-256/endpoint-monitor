@@ -81,6 +81,30 @@ test("management authenticates before bodies or database work and remains separa
   assert.equal(routed.status, 401)
 })
 
+test("only an explicit null expiry opts a credential out of expiration", async (context) => {
+  const { run, env, setNow } = await fixture(context)
+  for (const expiresAt of [undefined, false, 0, "", "null", "never", "2030-01-01"]) {
+    env.MANAGEMENT_CREDENTIALS = JSON.stringify([{ ...PRINCIPAL, expiresAt }])
+    result(await run("snapshot"), 503)
+  }
+  const otherToken = `epm_${"b".repeat(43)}`
+  const dated = { ...PRINCIPAL, id: "other", tokenHash: await sha256Hex(otherToken) }
+  const other = { headers: { authorization: `Bearer ${otherToken}` } }
+  env.MANAGEMENT_CREDENTIALS = JSON.stringify([dated, { ...PRINCIPAL, expiresAt: null }])
+  result(await run("snapshot", {}, other))
+  setNow(Date.parse(dated.expiresAt))
+  result(await run("snapshot", {}, other), 401)
+  result(await run("snapshot"))
+  result(await run("snapshot", { workspaceId: "workspace-b" }), 404)
+  result(await run("probe", probeInput), 403)
+
+  const plan = result(await run("configuration_plan", { ...actor, expectedRevision: 1, configuration: CANDIDATE }))
+  setNow(Date.parse(plan.expiresAt))
+  result(await apply(run, plan), 409)
+  env.MANAGEMENT_CREDENTIALS = JSON.stringify([dated])
+  result(await run("snapshot"), 401)
+})
+
 test("management rejects malformed, oversized, and unknown input without private error details", async (context) => {
   const { run, env, logs } = await fixture(context)
   for (const body of ["{", "[]", JSON.stringify({ version: 2, command: "snapshot", input: { workspaceId: "workspace-a" } }),
