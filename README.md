@@ -256,6 +256,8 @@ npm run check
 
 CI renders the cover after the release checks and retains it as an artifact. Successful default-branch runs publish a changed image to `docs/screenshots/cover.png` with an image-only commit. Publication checks that the source revision is still the branch tip; superseded runs leave publication to the newer build. Pull requests render without publishing. The CI workflow also supports manual refreshes.
 
+On pushes, CI compares the full push with its previous tip and refreshes the cover only when the rendering inputs listed in the workflow change. If the previous tip is unavailable, CI renders conservatively. Use a manual run on `main` to refresh after a dependency change.
+
 See the [changelog](CHANGELOG.md), [release procedure](docs/releases.md), and [contribution guidance](CONTRIBUTING.md). The project is licensed under [MIT](LICENSE).
 
 ## Cover image density
